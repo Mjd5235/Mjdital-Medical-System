@@ -1,1608 +1,903 @@
+// app/admin/insurance/policies/policies.tsx
 "use client";
 
+import Link from "next/link";
+import { useSearchParams } from "next/navigation";
+import { Suspense, useCallback, useDeferredValue, useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
-    useCallback,
-    useDeferredValue,
-    useEffect,
-    useId,
-    useLayoutEffect,
-    useMemo,
-    useRef,
-    useState,
-    type FormEvent,
-    type KeyboardEvent as ReactKeyboardEvent,
-    type ReactNode,
-} from "react";
-import { createPortal } from "react-dom";
-import {
-    Building2,
-    CalendarDays,
-    Check,
-    CheckCircle2,
-    ChevronDown,
-    ChevronLeft,
-    ChevronRight,
-    CircleAlert,
-    Copy,
-    MoreHorizontal,
-    Pencil,
-    Plus,
-    Power,
-    RotateCcw,
-    Search,
-    ShieldCheck,
-    Trash2,
-    X,
+    Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, Copy, Info,
+    Pencil, Plus, RotateCcw, Search, Trash2, X,
 } from "lucide-react";
 import type { Locale } from "@/lib/i18n/types";
 import AdminSidebar from "@/components/AdminPortalSidebar/Sidebar";
 import AdminHeader from "@/components/AdminPortalHeader/Header";
 import {
-    createPolicyAction,
-    deletePolicyAction,
-    getPoliciesAction,
-    setPolicyActiveStatusAction,
-    updatePolicyAction,
-    type PolicyActionResult,
-    type PolicyCopayTypeValue,
-    type PolicyInput,
-    type PolicyProviderOption,
-    type PolicyRow,
+    createPolicyAction, deletePolicyAction, getPoliciesAction, setPolicyActiveStatusAction, updatePolicyAction,
+    type PolicyActionResult, type PolicyClinicOption, type PolicyInput, type PolicyMutationData,
+    type PolicyProviderOption, type PolicyRow, type StandardTierCode,
 } from "./actions";
 
+const PAGE_SIZE = 6;
+const PAYERS_HREF = "/admin/insurance/payers";
+const POLICIES_HREF = "/admin/insurance/policies";
+/** Standard network hierarchy, highest first. */
+const TIER_ORDER: readonly StandardTierCode[] = ["VIP", "NW1", "NW2", "NW3"];
+
 /* ------------------------------------------------------------------ */
-/* constants & types                                                   */
+/* messages                                                            */
 /* ------------------------------------------------------------------ */
-
-const PAGE_SIZE = 4;
-const TOAST_MS = 6000;
-const MAX_TOASTS = 3;
-const ANIM_MS = 200;
-const REFRESH_AFTER_MS = 60_000;
-
-
-type PoliciesTiersProps = {
-    initialLocale: Locale;
-};
-
-type StatusFilter = "ALL" | "ACTIVE" | "INACTIVE";
-
-type ModalState =
-    | { mode: "create" }
-    | { mode: "edit"; policy: PolicyRow }
-    | { mode: "duplicate"; policy: PolicyRow }
-    | null;
-
-type Notice = { kind: "success" | "error"; message: string };
-type ToastItem = Notice & { id: number };
-
-type DropdownOption = {
-    value: string;
-    label: string;
-    avatar?: { name: string; logoUrl: string | null };
-};
-
-type FormErrors = Partial<
-    Record<
-        "providerId" | "nameEn" | "policyNumber" | "copayValue" | "maxPatientShare" | "expiryDate",
-        string
-    >
->;
 
 const en = {
-    title: "Contract Tiers & Co-payments",
-    breadcrumbRoot: "Insurance & Contracts",
-    breadcrumbCurrent: "Contract Tiers & Co-payments",
-    subtitle: "Manage insurance plans, patient co-payments, and NPHIES-ready contract details.",
-    add: "Create New Policy",
-    search: "Search by plan name or policy number",
+    companies: "Insurance Companies",
+    manage: "Manage Classes",
+    title: "Insurance Classes",
     allPayers: "All Payers",
     allStatuses: "All Statuses",
-    active: "Active",
-    inactive: "Inactive",
-    resetFilters: "Reset Filters",
-    colPlan: "Plan / Tier",
-    colNumber: "Policy Number",
-    colCopay: "Patient Co-pay",
-    colExpiry: "Contract Expiry",
-    colStatus: "Status",
-    colActions: "Actions",
-    showing: (from: number, to: number, total: number) =>
-        `Showing ${from}–${to} of ${total} policies`,
-    empty: "No policies match your filters.",
-    emptyAll: "No insurance policies yet. Create your first policy.",
+    allNetworks: "All Networks",
+    accepted: "Accepted at Center",
+    notCovered: "Not Covered",
+    providerCode: "Provider Code",
+    contractExpires: "Contract expires",
+    add: "Add Custom Class",
+    classes: (n: number) => `${n} Classes`,
+    activeCount: (n: number) => `${n} Active`,
+    exceptions: (n: number) => `${n} Exceptions`,
+    search: "Search by class name, network code or internal code",
+    reset: "Reset Filters",
+    colName: "Class Name & Code",
+    colEligibility: "Center Eligibility",
+    colCopay: "Default Co-pay Rule",
+    colPre: "Pre-approval Rule",
+    colExceptions: "Clinic Exceptions",
+    colEdit: "Edit Rules",
+    standard: "Standard",
+    edit: "Edit",
+    duplicate: "Duplicate",
+    delete: "Delete",
+    fullCover: "Full Cover",
+    upTo: "up to",
     fixed: "Fixed",
-    max: "max",
     sar: "SAR",
-    noExpiry: "—",
-    loading: "Loading policies",
-    retry: "Try again",
-    loadFailed: "Unable to load policies. Please refresh the page and try again.",
-    modalCreate: "Create New Insurance Policy",
-    modalEdit: "Edit Insurance Policy",
-    modalDuplicate: "Duplicate Insurance Policy",
-    modalDesc: "Connect an insurance plan to a payer and define patient cost sharing.",
-    modalDuplicateDesc:
-        "Review the copied details and enter a new, unique contract number before saving.",
+    notConfigured: "Rules not configured",
+    preServices: "Approval required for services only",
+    preConsult: "Pre-approval required for consultation",
+    preBoth: "Pre-approval for consultation & services",
+    preNone: "No pre-approval required",
+    excluded: "Excluded",
+    included: "Included",
+    allIncluded: "All Clinics Included",
+    createTitle: "Create New Insurance Class",
+    duplicateTitle: "Duplicate Insurance Class",
+    rulesTitle: "Coverage Rules",
+    createSubtitle: "Connect a class to a payer and define patient cost sharing.",
     copySuffix: " (Copy)",
+    details: "Class Details",
     payer: "Insurance Payer",
-    payerPlaceholder: "Select a payer",
-    noPayers: "No payers available",
+    selectPayer: "Select a payer",
     planName: "Plan / Tier Name",
-    planPlaceholder: "e.g. Class A VIP",
-    policyNumber: "Official Policy / Contract Number",
-    policyPlaceholder: "e.g. POL-BUPA-2026-001",
-    nphiesHelp: "Required for integration with the NPHIES platform.",
-    expiry: "Contract Expiry",
-    optional: "Optional",
-    financial: "Financial Configuration",
+    planNameAr: "Plan Name (Arabic)",
+    internalCode: "Internal Class Code (Optional)",
+    network: "NPHIES Network Code (Required)",
+    networkHelp: "Exact network code returned by NPHIES eligibility response (e.g., VIP, NW1, NW2)",
+    copaySettings: "Co-pay Settings",
     percentage: "Percentage %",
     fixedAmount: "Fixed Amount SAR",
-    copayValue: "Co-pay Value",
-    maxShare: "Maximum Patient Share",
-    activateNow: "Activate policy immediately",
-    activateHelp: "Policy will be available for use in patient registration and claims.",
+    defaultCopay: "Default Co-pay (%)",
+    fixedCopay: "Co-pay Amount (SAR)",
+    maxCopay: "Maximum Co-pay (SAR)",
+    optional: "Optional",
+    capped: (v: string) => `Patient responsibility is capped at ${v} SAR`,
+    preTitle: "NPHIES Pre-approval Rules",
+    preConsultCheck: "Pre-approval required for consultation",
+    preServicesCheck: "Pre-approval required for procedures and lab tests",
+    clinicTitle: "Clinic / Department Exceptions",
+    noClinics: "No clinics have been added yet.",
+    activateNow: "Activate class immediately",
+    footerNote: "Changes apply to this center's coverage rules after saving. Expiry follows the payer contract.",
     cancel: "Cancel",
-    save: "Save Policy",
-    saveChanges: "Save Changes",
-    errProvider: "Select an insurance payer.",
-    errName: "Enter a plan / tier name (2–120 characters).",
-    errPolicyNumber: "Use 3–60 characters: letters, digits, . _ / -",
-    errPolicyNumberRequired: "The policy / contract number is required.",
-    errDuplicateNumberRequired:
-        "Required: enter a new, unique contract number for this copy.",
-    errPolicyDuplicate: "This policy number is already registered for this payer. Please change it.",
+    saveClass: "Save Class",
+    payerInactiveNote: "This company is not contracted. Activate its contract in Insurance Providers before accepting classes.",
+    errPayer: "Select an insurance payer.",
+    errName: "Enter a name (2–120 characters).",
+    errNumber: "Use 3–60 characters: letters, digits, . _ / -",
+    errDuplicate: "This internal class code is already registered for this payer.",
+    errNetwork: "Use letters, digits, spaces, . _ -",
+    errNetworkRequired: "Enter the NPHIES network code.",
+    errNetworkDuplicate: "This NPHIES network code is already assigned to another class for this insurer. NPHIES eligibility responses return network codes such as NW2, so a duplicate makes rule matching ambiguous.",
+    gatedNote: "Enter the co-pay rule before this class can be accepted at the center. It will be switched to Covered when you save.",
     errCopay: "Enter a valid co-pay value.",
-    errPercent: "Percentage must be between 0 and 100.",
-    errMax: "Enter a valid SAR amount greater than 0.",
-    errExpiry: "Enter a valid expiry date.",
-    errExpiredActive: "This contract has expired. Extend the expiry date or turn off activation.",
-    menuEdit: "Edit policy",
-    menuDuplicate: "Duplicate",
-    menuActivate: "Activate",
-    menuDeactivate: "Deactivate",
-    menuDelete: "Delete",
-    toggleHintOff: "Click to deactivate",
-    toggleHintOn: "Click to activate",
-    deleteTitle: "Delete this policy?",
-    deleteBody: (name: string) =>
-        `“${name}” will be permanently removed. Policies assigned to patients cannot be deleted.`,
-    deleteConfirm: "Delete policy",
-    created: "Policy created.",
-    updated: "Policy updated.",
-    activated: "Policy activated.",
-    deactivated: "Policy deactivated.",
-    deleted: "Policy deleted.",
+    errMax: "Enter an amount greater than 0.",
+    deleteTitle: "Delete this class?",
+    deleteBody: (name: string) => `“${name}” will be permanently removed.`,
+    created: "Class created.",
+    updated: "Class saved.",
+    activated: "Class accepted at the center.",
+    deactivated: "Class marked as not covered.",
+    hierarchy: "Higher network tiers automatically enabled per standard medical network hierarchy.",
+    deleted: "Class deleted.",
     failed: "The operation failed and was reverted.",
-    expiredCannotActivate: "This contract has expired. Edit the policy and extend its expiry first.",
-    close: "Close",
-    rowActions: "Row actions",
-    page: "Page",
+    loadFailed: "Unable to load insurance classes.",
+    retry: "Try again",
+    empty: "No classes match your filters.",
+    emptyAll: "No insurance classes yet. Activate a company or create the first class.",
+    showing: (a: number, b: number, n: number) => `Showing ${a}–${b} of ${n} classes`,
     previous: "Previous page",
     next: "Next page",
+    close: "Close",
+    codes: {
+        UNAUTHORIZED: "Your session has expired. Sign in and try again.",
+        RECORD_NOT_FOUND: "The record no longer exists. Refresh the page.",
+        DUPLICATE_POLICY_NUMBER: "This internal class code is already registered for this payer.",
+        PAYER_INACTIVE: "Activate the payer's contract before activating this class.",
+        PAYER_NOT_FOUND: "The selected payer was not found.",
+        NETWORK_REQUIRED: "Enter the NPHIES network code.",
+        DUPLICATE_NETWORK_CODE: "This NPHIES network code is already assigned to another class for this insurer. NPHIES eligibility responses return network codes such as NW2, so a duplicate makes rule matching ambiguous.",
+        RULES_NOT_CONFIGURED: "Set the co-pay rules before this class can be accepted at the center.",
+        STANDARD_CLASS: "Standard classes cannot be deleted. Turn them off instead.",
+        POLICY_IN_USE: "This class is assigned to patients. Deactivate it instead.",
+        POLICY_HAS_PRICES: "This class has contract prices. Remove them or deactivate it.",
+        INVALID_CLINIC: "A selected clinic was not found.",
+    } as Record<string, string>,
 };
 
 type Messages = typeof en;
 
 const ar: Messages = {
-    title: "فئات العقود ونسب التحمل",
-    breadcrumbRoot: "إدارة التأمين والعقود",
-    breadcrumbCurrent: "فئات العقود ونسب التحمل",
-    subtitle: "إدارة خطط التأمين ومشاركة المريض في التكلفة وتفاصيل العقود الجاهزة للربط مع نفيس.",
-    add: "إنشاء وثيقة جديدة",
-    search: "ابحث باسم الخطة أو رقم الوثيقة",
+    companies: "شركات التأمين",
+    manage: "إدارة الفئات",
+    title: "فئات التأمين",
     allPayers: "جميع شركات التأمين",
     allStatuses: "جميع الحالات",
-    active: "نشطة",
-    inactive: "غير نشطة",
-    resetFilters: "إعادة ضبط التصفية",
-    colPlan: "الخطة / الفئة",
-    colNumber: "رقم الوثيقة",
-    colCopay: "مشاركة المريض",
-    colExpiry: "انتهاء العقد",
-    colStatus: "الحالة",
-    colActions: "الإجراءات",
-    showing: (from: number, to: number, total: number) =>
-        `عرض ${from}–${to} من ${total} وثيقة`,
-    empty: "لا توجد وثائق مطابقة للتصفية.",
-    emptyAll: "لا توجد وثائق تأمين بعد. أنشئ أول وثيقة.",
-    fixed: "ثابت",
-    max: "حد أقصى",
+    allNetworks: "جميع الشبكات",
+    accepted: "مقبولة في المركز",
+    notCovered: "غير مغطاة",
+    providerCode: "رمز مقدم الخدمة",
+    contractExpires: "انتهاء العقد",
+    add: "إضافة فئة مخصصة",
+    classes: (n) => `${n} فئات`,
+    activeCount: (n) => `${n} نشطة`,
+    exceptions: (n) => `${n} استثناءات`,
+    search: "ابحث باسم الفئة أو رمز الشبكة أو الرمز الداخلي",
+    reset: "إعادة ضبط التصفية",
+    colName: "اسم الفئة ورمزها",
+    colEligibility: "القبول في المركز",
+    colCopay: "قاعدة التحمل",
+    colPre: "قاعدة الموافقة المسبقة",
+    colExceptions: "استثناءات العيادات",
+    colEdit: "تعديل القواعد",
+    standard: "قياسية",
+    edit: "تعديل",
+    duplicate: "نسخ",
+    delete: "حذف",
+    fullCover: "تغطية كاملة",
+    upTo: "بحد أقصى",
+    fixed: "مبلغ ثابت",
     sar: "ر.س",
-    noExpiry: "—",
-    loading: "جارٍ تحميل الوثائق",
-    retry: "إعادة المحاولة",
-    loadFailed: "تعذّر تحميل الوثائق. حدّث الصفحة وحاول مرة أخرى.",
-    modalCreate: "إنشاء وثيقة تأمين جديدة",
-    modalEdit: "تعديل وثيقة التأمين",
-    modalDuplicate: "نسخ وثيقة التأمين",
-    modalDesc: "اربط خطة تأمين بشركة تأمين وحدّد مشاركة المريض في التكلفة.",
-    modalDuplicateDesc: "راجع البيانات المنسوخة وأدخل رقم عقد جديدًا وفريدًا قبل الحفظ.",
+    notConfigured: "القواعد غير مُعدّة",
+    preServices: "الموافقة مطلوبة للخدمات فقط",
+    preConsult: "موافقة مسبقة للكشفية",
+    preBoth: "موافقة مسبقة للكشفية والخدمات",
+    preNone: "لا تتطلب موافقة مسبقة",
+    excluded: "مستثناة",
+    included: "مشمولة",
+    allIncluded: "جميع العيادات مشمولة",
+    createTitle: "إنشاء فئة تأمين جديدة",
+    duplicateTitle: "نسخ فئة التأمين",
+    rulesTitle: "قواعد التغطية",
+    createSubtitle: "اربط الفئة بشركة تأمين وحدّد مشاركة المريض في التكلفة.",
     copySuffix: " (نسخة)",
+    details: "بيانات الفئة",
     payer: "شركة التأمين",
-    payerPlaceholder: "اختر شركة التأمين",
-    noPayers: "لا توجد شركات تأمين",
+    selectPayer: "اختر شركة التأمين",
     planName: "اسم الخطة / الفئة",
-    planPlaceholder: "مثال: Class A VIP",
-    policyNumber: "رقم الوثيقة / العقد الرسمي",
-    policyPlaceholder: "مثال: POL-BUPA-2026-001",
-    nphiesHelp: "مطلوب للتكامل مع منصة نفيس.",
-    expiry: "انتهاء العقد",
-    optional: "اختياري",
-    financial: "الإعدادات المالية",
+    planNameAr: "اسم الخطة (بالعربية)",
+    internalCode: "الرمز الداخلي للفئة (اختياري)",
+    network: "رمز شبكة نفيس (إلزامي)",
+    networkHelp: "رمز الشبكة كما يرد تمامًا في استجابة الأهلية من نفيس (مثل VIP وNW1 وNW2)",
+    copaySettings: "إعدادات التحمل",
     percentage: "نسبة مئوية %",
     fixedAmount: "مبلغ ثابت ر.س",
-    copayValue: "قيمة المشاركة",
-    maxShare: "الحد الأقصى لحصة المريض",
-    activateNow: "تفعيل الوثيقة فورًا",
-    activateHelp: "ستكون الوثيقة متاحة للاستخدام في تسجيل المرضى والمطالبات.",
+    defaultCopay: "نسبة التحمل (%)",
+    fixedCopay: "مبلغ التحمل (ر.س)",
+    maxCopay: "الحد الأقصى للتحمل (ر.س)",
+    optional: "اختياري",
+    capped: (v) => `لا تتجاوز حصة المريض ${v} ر.س`,
+    preTitle: "قواعد الموافقة المسبقة (نفيس)",
+    preConsultCheck: "موافقة مسبقة مطلوبة للكشفية",
+    preServicesCheck: "موافقة مسبقة مطلوبة للإجراءات والتحاليل",
+    clinicTitle: "استثناءات العيادات / الأقسام",
+    noClinics: "لم تتم إضافة عيادات بعد.",
+    activateNow: "تفعيل الفئة فورًا",
+    footerNote: "تُطبّق التغييرات على قواعد التغطية في المركز بعد الحفظ. ويتبع الانتهاء عقد شركة التأمين.",
     cancel: "إلغاء",
-    save: "حفظ الوثيقة",
-    saveChanges: "حفظ التغييرات",
-    errProvider: "اختر شركة التأمين.",
-    errName: "أدخل اسم الخطة / الفئة (من 2 إلى 120 حرفًا).",
-    errPolicyNumber: "استخدم من 3 إلى 60 حرفًا: أحرف وأرقام و . _ / -",
-    errPolicyNumberRequired: "رقم الوثيقة / العقد مطلوب.",
-    errDuplicateNumberRequired: "مطلوب: أدخل رقم عقد جديدًا وفريدًا لهذه النسخة.",
-    errPolicyDuplicate: "رقم السياسة هذا مسجل مسبقاً لهذه الشركة، يرجى التعديل.",
-    errCopay: "أدخل قيمة مشاركة صحيحة.",
-    errPercent: "يجب أن تكون النسبة بين 0 و 100.",
-    errMax: "أدخل مبلغًا صحيحًا بالريال أكبر من 0.",
-    errExpiry: "أدخل تاريخ انتهاء صحيحًا.",
-    errExpiredActive: "انتهى هذا العقد. مدّد تاريخ الانتهاء أو أوقف التفعيل.",
-    menuEdit: "تعديل الوثيقة",
-    menuDuplicate: "نسخ",
-    menuActivate: "تفعيل",
-    menuDeactivate: "إيقاف",
-    menuDelete: "حذف",
-    toggleHintOff: "اضغط للإيقاف",
-    toggleHintOn: "اضغط للتفعيل",
-    deleteTitle: "حذف هذه الوثيقة؟",
-    deleteBody: (name: string) =>
-        `سيتم حذف «${name}» نهائيًا. لا يمكن حذف الوثائق المرتبطة بمرضى.`,
-    deleteConfirm: "حذف الوثيقة",
-    created: "تم إنشاء الوثيقة.",
-    updated: "تم تحديث الوثيقة.",
-    activated: "تم تفعيل الوثيقة.",
-    deactivated: "تم إيقاف الوثيقة.",
-    deleted: "تم حذف الوثيقة.",
+    saveClass: "حفظ الفئة",
+    payerInactiveNote: "هذه الشركة غير متعاقدة. فعّل عقدها من شركات التأمين قبل قبول الفئات.",
+    errPayer: "اختر شركة التأمين.",
+    errName: "أدخل اسمًا من 2 إلى 120 حرفًا.",
+    errNumber: "استخدم من 3 إلى 60 حرفًا: أحرف وأرقام و . _ / -",
+    errDuplicate: "الرمز الداخلي مسجل مسبقًا لهذه الشركة.",
+    errNetwork: "استخدم أحرفًا وأرقامًا ومسافات و . _ -",
+    errNetworkRequired: "أدخل رمز شبكة نفيس.",
+    errNetworkDuplicate: "رمز شبكة نفيس هذا مستخدم بالفعل في فئة أخرى لهذه الشركة. ترجع استجابات الأهلية من نفيس رموز شبكات مثل NW2، والتكرار يجعل مطابقة القواعد غير واضحة.",
+    gatedNote: "أدخل قاعدة التحمل قبل قبول هذه الفئة في المركز. ستتحول إلى «مغطاة» عند الحفظ.",
+    errCopay: "أدخل قيمة تحمل صحيحة.",
+    errMax: "أدخل مبلغًا أكبر من 0.",
+    deleteTitle: "حذف هذه الفئة؟",
+    deleteBody: (name) => `سيتم حذف «${name}» نهائيًا.`,
+    created: "تم إنشاء الفئة.",
+    updated: "تم حفظ الفئة.",
+    activated: "الفئة مقبولة في المركز.",
+    deactivated: "تم تعيين الفئة كغير مغطاة.",
+    hierarchy: "تم تفعيل الشبكات الأعلى تلقائيًا وفق التسلسل الهرمي المعتمد للشبكات الطبية.",
+    deleted: "تم حذف الفئة.",
     failed: "فشلت العملية وتمت إعادة الحالة السابقة.",
-    expiredCannotActivate: "انتهى هذا العقد. عدّل الوثيقة ومدّد تاريخ الانتهاء أولًا.",
-    close: "إغلاق",
-    rowActions: "إجراءات الصف",
-    page: "صفحة",
+    loadFailed: "تعذّر تحميل فئات التأمين.",
+    retry: "إعادة المحاولة",
+    empty: "لا توجد فئات مطابقة للتصفية.",
+    emptyAll: "لا توجد فئات تأمين بعد. فعّل شركة تأمين أو أنشئ أول فئة.",
+    showing: (a, b, n) => `عرض ${a}–${b} من ${n} فئة`,
     previous: "الصفحة السابقة",
     next: "الصفحة التالية",
+    close: "إغلاق",
+    codes: {
+        UNAUTHORIZED: "انتهت الجلسة. سجّل الدخول مرة أخرى.",
+        RECORD_NOT_FOUND: "لم يعد السجل موجودًا. حدّث الصفحة.",
+        DUPLICATE_POLICY_NUMBER: "الرمز الداخلي مسجل مسبقًا لهذه الشركة.",
+        PAYER_INACTIVE: "فعّل عقد شركة التأمين قبل تفعيل الفئة.",
+        PAYER_NOT_FOUND: "لم يتم العثور على شركة التأمين.",
+        NETWORK_REQUIRED: "أدخل رمز شبكة نفيس.",
+        DUPLICATE_NETWORK_CODE: "رمز شبكة نفيس هذا مستخدم بالفعل في فئة أخرى لهذه الشركة. ترجع استجابات الأهلية من نفيس رموز شبكات مثل NW2، والتكرار يجعل مطابقة القواعد غير واضحة.",
+        RULES_NOT_CONFIGURED: "حدّد قواعد التحمل قبل قبول هذه الفئة في المركز.",
+        STANDARD_CLASS: "لا يمكن حذف الفئات القياسية. أوقفها بدلًا من ذلك.",
+        POLICY_IN_USE: "الفئة مرتبطة بمرضى. أوقفها بدلًا من حذفها.",
+        POLICY_HAS_PRICES: "للفئة أسعار تعاقدية. احذف الأسعار أو أوقف الفئة.",
+        INVALID_CLINIC: "لم يتم العثور على إحدى العيادات.",
+    },
 };
 
-const messages: Record<Locale, Messages> = { en, ar } as Record<Locale, Messages>;
+/* ------------------------------------------------------------------ */
+/* styles & helpers                                                    */
+/* ------------------------------------------------------------------ */
 
-const baseInput =
-    "h-12 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950/60 px-3 text-sm text-slate-900 dark:text-slate-100 outline-none transition-colors duration-150 placeholder:text-slate-500 focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20 disabled:cursor-not-allowed disabled:opacity-50";
-
-const tealButton =
-    "inline-flex items-center justify-center gap-2 rounded-lg bg-teal-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors duration-150 hover:bg-teal-500 focus:outline-none focus:ring-2 focus:ring-teal-500 focus:ring-offset-2 focus:ring-offset-white dark:focus:ring-offset-slate-950 disabled:cursor-not-allowed disabled:opacity-50";
-
+const inputClass =
+    "h-12 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-900 outline-none transition-colors duration-150 placeholder:text-slate-500 focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20 disabled:cursor-not-allowed disabled:opacity-50 aria-[invalid=true]:border-rose-500 dark:border-slate-700 dark:bg-slate-950/60 dark:text-slate-100 dark:[color-scheme:dark]";
+const primaryButton =
+    "inline-flex h-11 items-center justify-center gap-2 rounded-lg bg-teal-600 px-5 text-sm font-semibold text-white transition-colors duration-150 hover:bg-teal-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 dark:focus-visible:ring-offset-slate-950";
 const outlineButton =
-    "inline-flex items-center justify-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 text-sm font-semibold text-slate-900 dark:text-slate-100 transition-colors duration-150 hover:border-teal-500 hover:text-teal-500 focus:outline-none focus:ring-2 focus:ring-teal-500 focus:ring-offset-2 focus:ring-offset-white dark:focus:ring-offset-slate-950 disabled:cursor-not-allowed disabled:opacity-50";
+    "inline-flex h-11 items-center justify-center gap-2 rounded-lg border border-slate-200 px-5 text-sm font-semibold text-slate-800 transition-colors duration-150 hover:border-teal-500 hover:text-teal-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:text-slate-100 dark:hover:text-teal-300";
+const badge = "inline-block rounded-lg px-3 py-1.5 text-xs font-semibold";
 
-/* ------------------------------------------------------------------ */
-/* pure helpers                                                        */
-/* ------------------------------------------------------------------ */
+/** Muted tints that sit well on the slate-950 / teal visual identity (same palette as the payers page). */
+const BADGE_TONES: readonly string[] = [
+    "border-teal-500/40 bg-teal-500/10 text-teal-700 dark:border-teal-400/30 dark:bg-teal-400/10 dark:text-teal-200",
+    "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/30 dark:bg-emerald-400/10 dark:text-emerald-200",
+    "border-sky-500/40 bg-sky-500/10 text-sky-700 dark:border-sky-400/30 dark:bg-sky-400/10 dark:text-sky-200",
+    "border-cyan-500/40 bg-cyan-500/10 text-cyan-700 dark:border-cyan-400/30 dark:bg-cyan-400/10 dark:text-cyan-200",
+    "border-indigo-500/40 bg-indigo-500/10 text-indigo-700 dark:border-indigo-400/30 dark:bg-indigo-400/10 dark:text-indigo-200",
+    "border-violet-500/40 bg-violet-500/10 text-violet-700 dark:border-violet-400/30 dark:bg-violet-400/10 dark:text-violet-200",
+    "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:border-amber-400/30 dark:bg-amber-400/10 dark:text-amber-200",
+    "border-rose-500/40 bg-rose-500/10 text-rose-700 dark:border-rose-400/30 dark:bg-rose-400/10 dark:text-rose-200",
+];
+const NAME_STOP_WORDS = new Set(["the", "al", "of", "for", "and", "company", "cooperative", "insurance"]);
 
-function newId(): string {
-    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-        return crypto.randomUUID();
+function badgeTone(seed: string): string {
+    let hash = 2166136261;
+    for (let index = 0; index < seed.length; index += 1) {
+        hash ^= seed.charCodeAt(index);
+        hash = Math.imul(hash, 16777619);
     }
-
-    const bytes = new Uint8Array(16);
-
-    crypto.getRandomValues(bytes);
-    bytes[6] = (bytes[6]! & 0x0f) | 0x40;
-    bytes[8] = (bytes[8]! & 0x3f) | 0x80;
-
-    const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
-
-    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+    return BADGE_TONES[(hash >>> 0) % BADGE_TONES.length]!;
 }
 
-function todayInRiyadh(): string {
-    return new Intl.DateTimeFormat("en-CA", {
-        timeZone: "Asia/Riyadh",
-        year: "numeric",
-        month: "2-digit",
-        day: "2-digit",
-    }).format(new Date());
+function initials(name: string): string {
+    const words = name.replace(/[()]/g, " ").split(/[\s/-]+/).filter(Boolean);
+    const meaningful = words.filter((word) => !NAME_STOP_WORDS.has(word.toLowerCase()));
+    const pool = meaningful.length ? meaningful : words;
+    const letters =
+        pool.length > 1
+            ? pool.slice(0, 2).map((word) => Array.from(word)[0] ?? "")
+            : Array.from(pool[0] ?? "").slice(0, 2);
+    return letters.join("").toUpperCase() || "?";
 }
 
-function isExpired(expiry: string | null): boolean {
-    return expiry !== null && expiry < todayInRiyadh();
-}
-
-function formatDate(iso: string | null, locale: Locale, fallback: string): string {
-    if (!iso) return fallback;
-
-    const date = new Date(`${iso}T00:00:00Z`);
-
-    if (Number.isNaN(date.getTime())) return fallback;
-
-    return new Intl.DateTimeFormat(locale === "ar" ? "ar-SA-u-ca-gregory-nu-latn" : "en-US", {
-        year: "numeric",
-        month: "short",
-        day: "2-digit",
-        timeZone: "UTC",
-    }).format(date);
-}
-
-function formatNumber(value: string): string {
-    if (!value.includes(".")) return value;
-
-    return value.replace(/0+$/, "").replace(/\.$/, "");
-}
-
-function copayLabel(policy: PolicyRow, t: Messages): string {
-    const value = formatNumber(policy.copayValue);
-
-    if (policy.copayType === "FIXED_AMOUNT") {
-        return `${t.fixed} ${t.sar} ${value}`;
-    }
-
-    return policy.maxPatientShare
-        ? `${value}% — ${t.max} ${t.sar} ${formatNumber(policy.maxPatientShare)}`
-        : `${value}%`;
-}
-
-function initialsOf(name: string): string {
-    const parts = name.trim().split(/\s+/).filter(Boolean);
-
-    return ((parts[0]?.[0] ?? "") + (parts[1]?.[0] ?? "")).toUpperCase() || "?";
-}
-
-function sanitizeDecimal(value: string): string {
-    const cleaned = value.replace(/[^\d.]/g, "");
-    const [integer = "", ...rest] = cleaned.split(".");
-
-    if (rest.length === 0) return integer.slice(0, 10);
-
-    return `${integer.slice(0, 10)}.${rest.join("").slice(0, 2)}`;
-}
-
-/** Unique-per-payer key used for the live duplicate check. */
-function numberKey(providerId: string, policyNumber: string): string {
-    return `${providerId}|${policyNumber.trim().toUpperCase()}`;
-}
-
-/** Localised message for a failed server result (known codes are translated). */
-function serverMessage(result: PolicyActionResult<unknown>, t: Messages): string {
-    if (result.code === "DUPLICATE_POLICY_NUMBER") return t.errPolicyDuplicate;
-    if (result.code === "POLICY_EXPIRED") return t.expiredCannotActivate;
-
-    return result.error ?? t.failed;
-}
-
-function buildRow(
-    id: string,
-    input: PolicyInput,
-    provider: PolicyProviderOption,
-    previous?: PolicyRow,
-): PolicyRow {
-    const isPercentage = input.copayType === "PERCENTAGE";
-    const maxText = String(input.maxPatientShare ?? "").trim();
-
-    return {
-        id,
-        // MODIFIED: removed `clinicId: provider.clinicId` (policies are organization-wide)
-        providerId: provider.id,
-        providerNameEn: provider.nameEn,
-        providerNameAr: provider.nameAr,
-        providerLogoUrl: provider.logoUrl,
-        nameEn: input.nameEn.trim().replace(/\s+/g, " "),
-        nameAr: input.nameAr === undefined ? (previous?.nameAr ?? null) : input.nameAr,
-        policyNumber: input.policyNumber.trim().toUpperCase(),
-        copayType: input.copayType,
-        copayValue: formatNumber(String(input.copayValue)),
-        maxPatientShare: isPercentage && maxText ? formatNumber(maxText) : null,
-        expiryDate: input.expiryDate ? input.expiryDate : null,
-        isActive: input.isActive,
-        createdAt: previous?.createdAt ?? new Date().toISOString(),
-    };
-}
-
-/* ------------------------------------------------------------------ */
-/* modal transition hook                                               */
-/* ------------------------------------------------------------------ */
-
-function useModalTransition(onClosed: () => void) {
-    const [entered, setEntered] = useState(false);
-    const closingRef = useRef(false);
-    const closeTimerRef = useRef<number | null>(null);
-    const onClosedRef = useRef(onClosed);
-
-    useEffect(() => {
-        onClosedRef.current = onClosed;
-    }, [onClosed]);
-
-    useEffect(() => {
-        const timer = window.setTimeout(() => setEntered(true), 16);
-
-        return () => window.clearTimeout(timer);
-    }, []);
-
-    useEffect(
-        () => () => {
-            if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
-        },
-        [],
-    );
-
-    useEffect(() => {
-        const previous = document.body.style.overflow;
-
-        document.body.style.overflow = "hidden";
-
-        return () => {
-            document.body.style.overflow = previous;
-        };
-    }, []);
-
-    const requestClose = useCallback(() => {
-        if (closingRef.current) return;
-
-        closingRef.current = true;
-        setEntered(false);
-        closeTimerRef.current = window.setTimeout(() => onClosedRef.current(), ANIM_MS);
-    }, []);
-
-    useEffect(() => {
-        const onKeyDown = (event: KeyboardEvent) => {
-            if (event.key === "Escape") requestClose();
-        };
-
-        document.addEventListener("keydown", onKeyDown);
-
-        return () => document.removeEventListener("keydown", onKeyDown);
-    }, [requestClose]);
-
-    return { entered, requestClose };
-}
-
-/* ------------------------------------------------------------------ */
-/* small presentational components                                     */
-/* ------------------------------------------------------------------ */
-
-function PayerAvatar({
-    name,
-    logoUrl,
-    size = "md",
-}: {
-    name: string;
-    logoUrl: string | null;
-    size?: "sm" | "md";
-}) {
-    const [failed, setFailed] = useState(false);
-    const dimension = size === "sm" ? "h-7 w-7 text-[10px]" : "h-12 w-12 text-sm";
-
-    if (logoUrl && !failed) {
-        return (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img
-                src={logoUrl}
-                alt=""
-                loading="lazy"
-                decoding="async"
-                onError={() => setFailed(true)}
-                className={`${dimension} shrink-0 rounded-full bg-white object-cover`}
-            />
-        );
-    }
-
+function PayerBadge({ seed, name, small }: { seed: string; name: string; small?: boolean }) {
+    const size = small ? "h-6 w-6 rounded-md text-[10px]" : "h-16 w-16 rounded-xl text-xl";
     return (
-        <span
-            aria-hidden="true"
-            className={`${dimension} grid shrink-0 place-items-center rounded-full bg-slate-200 font-bold text-slate-700 dark:bg-slate-700 dark:text-slate-100`}
-        >
-            {initialsOf(name)}
+        <span aria-hidden="true" dir="ltr" className={`${size} grid shrink-0 place-items-center border font-bold tracking-wide ${badgeTone(seed)}`}>
+            {initials(name)}
         </span>
     );
 }
 
-function StatusBadge({
-    active,
-    t,
-    onToggle,
+function newId(): string {
+    if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+    return "10000000-1000-4000-8000-100000000000".replace(/[018]/g, (c) =>
+        (Number(c) ^ (crypto.getRandomValues(new Uint8Array(1))[0]! & (15 >> (Number(c) / 4)))).toString(16),
+    );
+}
+
+function formatDate(date: string, locale: Locale): string {
+    return new Intl.DateTimeFormat(locale === "ar" ? "ar-SA-u-ca-gregory-nu-latn" : "en-US", {
+        month: "short", day: "2-digit", year: "numeric", timeZone: "UTC",
+    }).format(new Date(`${date}T00:00:00Z`));
+}
+
+function cleanDecimal(value: string): string {
+    const latin = value
+        .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+        .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+        .replace(/\u066B/g, ".")
+        .replace(/[^\d.]/g, "");
+    const [whole = "", ...rest] = latin.split(".");
+    return rest.length ? `${whole.slice(0, 10)}.${rest.join("").slice(0, 2)}` : whole.slice(0, 10);
+}
+
+function copayLabel(row: PolicyRow, t: Messages): string {
+    if (row.copayType === "FIXED_AMOUNT") return `${t.fixed} ${row.copayValue} ${t.sar}`;
+    if (Number(row.copayValue) === 0) return `0% (${t.fullCover})`;
+    return row.maxPatientShare ? `${row.copayValue}% ${t.upTo} ${row.maxPatientShare} ${t.sar}` : `${row.copayValue}%`;
+}
+
+/** Rows of the same payer ranked above a standard tier (VIP > NW1 > NW2 > NW3). Tiers without co-pay rules are never auto-enabled. */
+function higherTierRows(rows: PolicyRow[], row: PolicyRow): PolicyRow[] {
+    const index = row.standardTier ? TIER_ORDER.indexOf(row.standardTier) : -1;
+    if (index <= 0) return [];
+    const above = TIER_ORDER.slice(0, index);
+    return rows.filter(
+        (item) => item.providerId === row.providerId && item.rulesConfigured && item.standardTier !== null && above.includes(item.standardTier),
+    );
+}
+
+/** Descending coverage hierarchy: VIP, NW1, NW2, NW3, then custom classes. */
+function tierRank(row: PolicyRow): number {
+    const index = row.standardTier ? TIER_ORDER.indexOf(row.standardTier) : -1;
+    return index === -1 ? TIER_ORDER.length : index;
+}
+
+function networkRank(code: string): number {
+    const index = TIER_ORDER.indexOf(code as StandardTierCode);
+    return index === -1 ? TIER_ORDER.length : index;
+}
+
+function normalizeNetwork(value: string | null | undefined): string {
+    return (value ?? "").replace(/\s+/g, " ").trim().toUpperCase();
+}
+
+function once<T>(task: () => Promise<T>): () => Promise<T> {
+    let started: Promise<T> | null = null;
+    return () => (started ??= task());
+}
+
+/* ------------------------------------------------------------------ */
+/* optimistic store: confirmed rows + pending operations               */
+/* ------------------------------------------------------------------ */
+
+type Failure = { error?: string; code?: string };
+type Outcome<T> = { row: T | null } | Failure;
+type Operation<T> = { key: number; id: string; apply: (row: T | null) => T | null };
+type Mutation<T> = {
+    id: string;
+    apply: (row: T | null) => T | null;
+    run: () => Promise<Outcome<T>>;
+    onFail: (failure: Failure) => void;
+    isCreate?: boolean;
+};
+
+function upsert<T extends { id: string }>(list: T[], id: string, row: T | null): T[] {
+    const exists = list.some((item) => item.id === id);
+    if (!row) return exists ? list.filter((item) => item.id !== id) : list;
+    return exists ? list.map((item) => (item.id === id ? row : item)) : [row, ...list];
+}
+
+function useOptimisticRows<T extends { id: string }>() {
+    const [base, setBase] = useState<T[]>([]);
+    const [operations, setOperations] = useState<Operation<T>[]>([]);
+    const sequence = useRef(0);
+    const chains = useRef(new Map<string, Promise<void>>());
+    const failedCreates = useRef(new Set<string>());
+
+    const rows = useMemo(
+        () => operations.reduce((list, op) => upsert(list, op.id, op.apply(list.find((r) => r.id === op.id) ?? null)), base),
+        [base, operations],
+    );
+
+    // The UI updates now; server calls for the same row run strictly in order.
+    const mutate = useCallback(({ id, apply, run, onFail, isCreate }: Mutation<T>) => {
+        const key = ++sequence.current;
+        setOperations((current) => [...current, { key, id, apply }]);
+
+        const task = async () => {
+            let failure: Failure | null = null;
+            try {
+                if (failedCreates.current.has(id)) return;
+                const outcome = await run();
+                if ("row" in outcome) setBase((current) => upsert(current, id, outcome.row));
+                else failure = outcome;
+            } catch {
+                failure = {};
+            } finally {
+                // Dropping the operation is the rollback when the server rejected it.
+                setOperations((current) => current.filter((op) => op.key !== key));
+            }
+            if (failure) {
+                if (isCreate) failedCreates.current.add(id);
+                onFail(failure);
+            }
+        };
+
+        chains.current.set(id, (chains.current.get(id) ?? Promise.resolve()).then(task));
+    }, []);
+
+    const pending = operations.length > 0;
+    useEffect(() => {
+        if (!pending) return;
+        const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+        window.addEventListener("beforeunload", warn);
+        return () => window.removeEventListener("beforeunload", warn);
+    }, [pending]);
+
+    return { rows, setBase, mutate };
+}
+
+function toOutcome(result: PolicyActionResult<PolicyMutationData>): Outcome<PolicyRow> {
+    return result.success && result.data ? { row: result.data.policy } : { error: result.error, code: result.code };
+}
+
+/* ------------------------------------------------------------------ */
+/* shared UI                                                           */
+/* ------------------------------------------------------------------ */
+
+function Modal({
+    title, subtitle, isRtl, closeLabel, onClosed, width = "max-w-[660px]", children,
 }: {
-    active: boolean;
-    t: Messages;
-    onToggle: () => void;
+    title: string;
+    subtitle?: string;
+    isRtl: boolean;
+    closeLabel: string;
+    onClosed: () => void;
+    width?: string;
+    children: (close: () => void) => ReactNode;
 }) {
+    const [entered, setEntered] = useState(false);
+    const [closing, setClosing] = useState(false);
+    const dialogRef = useRef<HTMLElement>(null);
+    const timer = useRef(0);
+    const titleId = useId();
+    const shown = entered && !closing;
+
+    const close = () => {
+        if (timer.current) return;
+        setClosing(true);
+        timer.current = window.setTimeout(onClosed, 200);
+    };
+
+    useEffect(() => {
+        const previousFocus = document.activeElement as HTMLElement | null;
+        const overflow = document.body.style.overflow;
+        document.body.style.overflow = "hidden";
+        dialogRef.current?.focus({ preventScroll: true });
+        const enter = window.setTimeout(() => setEntered(true), 16);
+        return () => {
+            window.clearTimeout(enter);
+            window.clearTimeout(timer.current);
+            timer.current = 0;
+            document.body.style.overflow = overflow;
+            previousFocus?.focus?.({ preventScroll: true });
+        };
+    }, []);
+
+    return (
+        <div
+            className={`fixed inset-0 z-[110] flex overflow-y-auto bg-slate-900/50 p-3 transition-opacity duration-200 ease-out motion-reduce:transition-none dark:bg-slate-950/80 sm:p-6 ${shown ? "opacity-100" : "opacity-0"} ${closing ? "pointer-events-none" : ""}`}
+            onMouseDown={(event) => event.target === event.currentTarget && close()}
+            onKeyDown={(event) => {
+                if (event.key === "Escape") close();
+                if (event.key !== "Tab") return;
+                const items = dialogRef.current?.querySelectorAll<HTMLElement>("button:not([disabled]),input:not([disabled])");
+                if (!items?.length) return;
+                const first = items[0]!;
+                const last = items[items.length - 1]!;
+                if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+                else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+            }}
+        >
+            <section
+                ref={dialogRef}
+                tabIndex={-1}
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby={titleId}
+                dir={isRtl ? "rtl" : "ltr"}
+                className={`m-auto w-full ${width} rounded-2xl border border-slate-200 bg-white shadow-2xl shadow-black/50 outline-none transition-all duration-200 ease-out motion-reduce:transition-none dark:border-slate-700 dark:bg-slate-900 ${shown ? "translate-y-0 scale-100 opacity-100" : "translate-y-3 scale-95 opacity-0"}`}
+            >
+                <header className="flex items-start justify-between gap-4 px-6 pb-4 pt-6 sm:px-8">
+                    <div className="min-w-0">
+                        <h2 id={titleId} className="text-xl font-extrabold text-slate-900 dark:text-white sm:text-2xl">{title}</h2>
+                        {subtitle && <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">{subtitle}</p>}
+                    </div>
+                    <button type="button" onClick={close} aria-label={closeLabel} className="rounded-lg p-1.5 text-slate-500 transition-colors duration-150 hover:bg-slate-100 hover:text-slate-900 dark:hover:bg-slate-800 dark:hover:text-white">
+                        <X className="h-5 w-5" />
+                    </button>
+                </header>
+                {children(close)}
+            </section>
+        </div>
+    );
+}
+
+function Toggle({ checked, onChange, label }: { checked: boolean; onChange: () => void; label: string }) {
     return (
         <button
             type="button"
-            onClick={onToggle}
-            title={active ? t.toggleHintOff : t.toggleHintOn}
-            aria-label={`${active ? t.active : t.inactive} — ${active ? t.toggleHintOff : t.toggleHintOn}`}
-            className={`inline-flex items-center gap-2 whitespace-nowrap rounded-lg px-4 py-2.5 text-sm font-semibold transition-colors duration-150 focus:outline-none focus:ring-2 focus:ring-teal-500 ${active
-                ? "bg-emerald-500/10 text-emerald-500 hover:bg-emerald-500/20 dark:text-emerald-400"
-                : "bg-slate-200/70 text-slate-600 hover:bg-slate-200 dark:bg-slate-500/10 dark:text-slate-300 dark:hover:bg-slate-500/20"
-                }`}
+            role="switch"
+            aria-checked={checked}
+            aria-label={label}
+            onClick={onChange}
+            className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors duration-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 ${checked ? "bg-emerald-500" : "bg-slate-300 dark:bg-slate-600"}`}
         >
-            <span
-                className={`h-2.5 w-2.5 rounded-full transition-colors duration-150 ${active ? "bg-emerald-400" : "bg-slate-400"
-                    }`}
-            />
-            {active ? t.active : t.inactive}
+            <span className={`h-5 w-5 rounded-full bg-white shadow transition-transform duration-200 ${checked ? "translate-x-6 rtl:-translate-x-6" : "translate-x-1 rtl:-translate-x-1"}`} />
         </button>
     );
 }
 
-function Field({
-    id,
-    label,
-    error,
-    required = false,
-    hint,
-    children,
-}: {
-    id: string;
-    label: string;
-    error?: string;
-    required?: boolean;
-    hint?: string;
-    children: ReactNode;
-}) {
+function Field({ label, error, hint, helper, children }: { label: string; error?: string; hint?: string; helper?: string; children: ReactNode }) {
     return (
-        <div className="min-w-0">
-            <label
-                htmlFor={id}
-                className="mb-2 block text-sm font-semibold text-slate-900 dark:text-slate-100"
-            >
+        <label className="block min-w-0">
+            <span className="mb-2 block text-sm font-semibold text-slate-800 dark:text-slate-200">
                 {label}
-                {required && (
-                    <span className={`ms-1 ${error ? "text-rose-400" : "text-teal-500"}`}>*</span>
-                )}
-                {hint && (
-                    <span className="ms-2 text-xs font-normal text-slate-500 dark:text-slate-400">
-                        {hint}
-                    </span>
-                )}
-            </label>
+                {hint && <span className="ms-2 text-xs font-normal text-slate-500">{hint}</span>}
+            </span>
             {children}
-            {error && (
-                <span role="alert" className="mt-1 block text-xs font-medium text-rose-400">
-                    {error}
-                </span>
+            {helper && !error && <span className="mt-1 block text-xs text-slate-500 dark:text-slate-400">{helper}</span>}
+            {error && <span role="alert" className="mt-1 block text-xs font-medium text-rose-500">{error}</span>}
+        </label>
+    );
+}
+
+type Option = { value: string; label: string; badge?: { seed: string; name: string } };
+
+function Dropdown({
+    value, options, onChange, label, disabled, invalid,
+}: {
+    value: string;
+    options: Option[];
+    onChange: (value: string) => void;
+    label: string;
+    disabled?: boolean;
+    invalid?: boolean;
+}) {
+    const [open, setOpen] = useState(false);
+    const [active, setActive] = useState(0);
+    const rootRef = useRef<HTMLDivElement>(null);
+    const listId = useId();
+    const selected = options.find((option) => option.value === value);
+
+    useEffect(() => {
+        if (!open) return;
+        const outside = (event: PointerEvent) => {
+            if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
+        };
+        document.addEventListener("pointerdown", outside);
+        return () => document.removeEventListener("pointerdown", outside);
+    }, [open]);
+
+    useEffect(() => {
+        if (open) document.getElementById(`${listId}-${active}`)?.scrollIntoView({ block: "nearest" });
+    }, [open, active, listId]);
+
+    const show = () => {
+        setActive(Math.max(0, options.findIndex((option) => option.value === value)));
+        setOpen(true);
+    };
+    const choose = (option?: Option) => {
+        if (option) onChange(option.value);
+        setOpen(false);
+    };
+
+    return (
+        <div ref={rootRef} className="relative">
+            <button
+                type="button"
+                role="combobox"
+                aria-label={label}
+                aria-expanded={open}
+                aria-haspopup="listbox"
+                aria-controls={listId}
+                aria-activedescendant={open ? `${listId}-${active}` : undefined}
+                aria-invalid={invalid || undefined}
+                disabled={disabled}
+                onClick={() => (open ? setOpen(false) : show())}
+                onKeyDown={(event) => {
+                    if (event.key === "Tab") return setOpen(false);
+                    if (event.key === "Escape" && open) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        return setOpen(false);
+                    }
+                    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                        event.preventDefault();
+                        if (!open) return show();
+                        const step = event.key === "ArrowDown" ? 1 : -1;
+                        setActive((i) => Math.min(options.length - 1, Math.max(0, i + step)));
+                    }
+                    if (open && (event.key === "Enter" || event.key === " ")) {
+                        event.preventDefault();
+                        choose(options[active]);
+                    }
+                }}
+                className={`${inputClass} flex items-center gap-2 text-start`}
+            >
+                {selected?.badge && <PayerBadge small seed={selected.badge.seed} name={selected.badge.name} />}
+                <span className="min-w-0 flex-1 truncate">{selected?.label ?? label}</span>
+                <ChevronDown className={`h-4 w-4 shrink-0 transition-transform duration-150 ${open ? "rotate-180" : ""}`} />
+            </button>
+            {open && (
+                <ul id={listId} role="listbox" aria-label={label} className="absolute inset-x-0 top-full z-40 mt-1.5 max-h-64 overflow-y-auto rounded-xl border border-slate-200 bg-white p-1.5 text-sm shadow-2xl dark:border-slate-700 dark:bg-slate-900">
+                    {options.map((option, index) => (
+                        <li
+                            key={option.value}
+                            id={`${listId}-${index}`}
+                            role="option"
+                            aria-selected={option.value === value}
+                            onMouseEnter={() => setActive(index)}
+                            onClick={() => choose(option)}
+                            className={`flex cursor-pointer items-center gap-2 rounded-lg px-3 py-2.5 font-medium transition-colors duration-150 ${index === active ? "bg-teal-600 text-white" : ""}`}
+                        >
+                            {option.badge && <PayerBadge small seed={option.badge.seed} name={option.badge.name} />}
+                            <span className="min-w-0 flex-1 truncate">{option.label}</span>
+                            {option.value === value && <Check className="h-4 w-4 shrink-0" />}
+                        </li>
+                    ))}
+                </ul>
             )}
         </div>
     );
 }
 
-function SkeletonRows() {
-    return (
-        <>
-            {Array.from({ length: PAGE_SIZE }, (_, row) => (
-                <tr key={row} className="animate-pulse">
-                    <td className="px-6 py-5 align-middle">
-                        <div className="flex items-center gap-4">
-                            <div className="h-12 w-12 shrink-0 rounded-full bg-slate-200 dark:bg-slate-800" />
-                            <div className="space-y-2">
-                                <div className="h-4 w-32 rounded bg-slate-200 dark:bg-slate-800" />
-                                <div className="h-3 w-24 rounded bg-slate-200 dark:bg-slate-800" />
-                            </div>
-                        </div>
-                    </td>
-                    <td className="px-4 py-5 align-middle">
-                        <div className="h-10 w-40 rounded-lg bg-slate-200 dark:bg-slate-800" />
-                    </td>
-                    <td className="px-4 py-5 align-middle">
-                        <div className="h-10 w-40 rounded-lg bg-slate-200 dark:bg-slate-800" />
-                    </td>
-                    <td className="px-4 py-5 align-middle">
-                        <div className="h-4 w-28 rounded bg-slate-200 dark:bg-slate-800" />
-                    </td>
-                    <td className="px-4 py-5 align-middle">
-                        <div className="h-10 w-28 rounded-lg bg-slate-200 dark:bg-slate-800" />
-                    </td>
-                    <td className="px-4 py-5 align-middle">
-                        <div className="mx-auto h-11 w-11 rounded-lg bg-slate-200 dark:bg-slate-800" />
-                    </td>
-                </tr>
-            ))}
-        </>
-    );
-}
-
 /* ------------------------------------------------------------------ */
-/* dropdown                                                            */
+/* create / coverage rules / duplicate modal                           */
 /* ------------------------------------------------------------------ */
 
-function Dropdown({
-    id,
-    value,
-    onChange,
-    options,
-    placeholder,
-    disabled = false,
-    invalid = false,
-    ariaLabel,
-    icon: Icon,
-    isRtl,
-    className = "",
-}: {
-    id?: string;
-    value: string;
-    onChange: (value: string) => void;
-    options: DropdownOption[];
-    placeholder: string;
-    disabled?: boolean;
-    invalid?: boolean;
-    ariaLabel?: string;
-    icon: typeof Building2;
-    isRtl: boolean;
-    className?: string;
-}) {
-    const [open, setOpen] = useState(false);
-    const [activeIndex, setActiveIndex] = useState(-1);
-    const [position, setPosition] = useState<{ top: number; left: number; width: number } | null>(
-        null,
-    );
-    const buttonRef = useRef<HTMLButtonElement>(null);
-    const menuRef = useRef<HTMLDivElement>(null);
-    const listId = useId();
+type FormMode = "create" | "edit" | "duplicate";
+type FormErrors = Partial<Record<"providerId" | "nameEn" | "policyNumber" | "networkName" | "copayValue" | "maxPatientShare" | "isActive", string>>;
 
-    const selectedIndex = options.findIndex((option) => option.value === value);
-    const selected = selectedIndex >= 0 ? (options[selectedIndex] ?? null) : null;
-
-    const reposition = useCallback(() => {
-        const button = buttonRef.current;
-        const menu = menuRef.current;
-
-        if (!button || !menu) return;
-
-        const rect = button.getBoundingClientRect();
-        const height = menu.offsetHeight;
-        const margin = 8;
-        const gap = 6;
-        const spaceBelow = window.innerHeight - rect.bottom - margin;
-        const spaceAbove = rect.top - margin;
-        const placeAbove = height + gap > spaceBelow && spaceAbove > spaceBelow;
-
-        let top = placeAbove ? rect.top - height - gap : rect.bottom + gap;
-
-        top = Math.min(Math.max(margin, top), Math.max(margin, window.innerHeight - height - margin));
-
-        setPosition({ top, left: rect.left, width: rect.width });
-    }, []);
-
-    useLayoutEffect(() => {
-        if (open) reposition();
-    }, [open, reposition]);
-
-    useEffect(() => {
-        if (!open) {
-            setPosition(null);
-            return;
-        }
-
-        const onPointerDown = (event: MouseEvent | TouchEvent) => {
-            const target = event.target as Node;
-
-            if (menuRef.current?.contains(target) || buttonRef.current?.contains(target)) return;
-
-            setOpen(false);
-        };
-
-        const onScroll = (event: Event) => {
-            if (menuRef.current?.contains(event.target as Node)) return;
-            reposition();
-        };
-
-        const onResize = () => reposition();
-
-        document.addEventListener("mousedown", onPointerDown);
-        document.addEventListener("touchstart", onPointerDown);
-        window.addEventListener("resize", onResize);
-        window.addEventListener("scroll", onScroll, true);
-
-        return () => {
-            document.removeEventListener("mousedown", onPointerDown);
-            document.removeEventListener("touchstart", onPointerDown);
-            window.removeEventListener("resize", onResize);
-            window.removeEventListener("scroll", onScroll, true);
-        };
-    }, [open, reposition]);
-
-    useEffect(() => {
-        if (!open || activeIndex < 0) return;
-
-        menuRef.current
-            ?.querySelector<HTMLElement>(`[data-index="${activeIndex}"]`)
-            ?.scrollIntoView({ block: "nearest" });
-    }, [open, activeIndex]);
-
-    useEffect(() => {
-        if (disabled) setOpen(false);
-    }, [disabled]);
-
-    function openMenu() {
-        if (disabled) return;
-        setActiveIndex(selectedIndex >= 0 ? selectedIndex : options.length > 0 ? 0 : -1);
-        setOpen(true);
-    }
-
-    function choose(index: number) {
-        const option = options[index];
-
-        if (!option) return;
-
-        onChange(option.value);
-        setOpen(false);
-        buttonRef.current?.focus();
-    }
-
-    function handleKeyDown(event: ReactKeyboardEvent<HTMLButtonElement>) {
-        if (disabled) return;
-
-        const lastIndex = options.length - 1;
-
-        switch (event.key) {
-            case "ArrowDown":
-            case "ArrowUp": {
-                event.preventDefault();
-
-                if (!open) {
-                    openMenu();
-                    return;
-                }
-
-                const goDown = event.key === "ArrowDown";
-
-                setActiveIndex((current) => {
-                    if (lastIndex < 0) return -1;
-                    const next = goDown ? current + 1 : current - 1;
-                    return Math.min(Math.max(next, 0), lastIndex);
-                });
-                return;
-            }
-            case "Home":
-                if (open) {
-                    event.preventDefault();
-                    setActiveIndex(lastIndex < 0 ? -1 : 0);
-                }
-                return;
-            case "End":
-                if (open) {
-                    event.preventDefault();
-                    setActiveIndex(lastIndex);
-                }
-                return;
-            case "Enter":
-            case " ":
-                event.preventDefault();
-
-                if (!open) openMenu();
-                else if (activeIndex >= 0) choose(activeIndex);
-                else setOpen(false);
-                return;
-            case "Escape":
-                if (open) {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    event.nativeEvent.stopImmediatePropagation();
-                    setOpen(false);
-                }
-                return;
-            case "Tab":
-                if (open) setOpen(false);
-                return;
-            default:
-                return;
-        }
-    }
-
-    return (
-        <span className="relative block">
-            {selected?.avatar ? (
-                <span className="pointer-events-none absolute start-3 top-1/2 -translate-y-1/2">
-                    <PayerAvatar
-                        name={selected.avatar.name}
-                        logoUrl={selected.avatar.logoUrl}
-                        size="sm"
-                    />
-                </span>
-            ) : (
-                <Icon className="pointer-events-none absolute start-4 top-1/2 h-5 w-5 -translate-y-1/2 text-slate-600 dark:text-slate-300" />
-            )}
-
-            <button
-                ref={buttonRef}
-                id={id}
-                type="button"
-                role="combobox"
-                aria-haspopup="listbox"
-                aria-expanded={open}
-                aria-controls={open ? listId : undefined}
-                aria-activedescendant={open && activeIndex >= 0 ? `${listId}-${activeIndex}` : undefined}
-                aria-label={ariaLabel}
-                aria-invalid={invalid || undefined}
-                disabled={disabled}
-                onClick={() => (open ? setOpen(false) : openMenu())}
-                onKeyDown={handleKeyDown}
-                onKeyUp={(event) => {
-                    if (event.key === " ") event.preventDefault();
-                }}
-                className={`${baseInput} flex cursor-pointer items-center text-start ps-12 pe-10 ${open ? "border-teal-500 ring-2 ring-teal-500/20" : ""
-                    } ${invalid ? "border-rose-500" : ""} ${className}`}
-            >
-                <span
-                    className={`block min-w-0 flex-1 truncate ${selected ? "" : "text-slate-500 dark:text-slate-400"
-                        }`}
-                >
-                    {selected ? selected.label : placeholder}
-                </span>
-            </button>
-
-            <ChevronDown
-                className={`pointer-events-none absolute end-4 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-600 transition-transform duration-150 dark:text-slate-300 ${open ? "rotate-180" : ""
-                    }`}
-            />
-
-            {open &&
-                createPortal(
-                    <div
-                        ref={menuRef}
-                        id={listId}
-                        role="listbox"
-                        aria-label={ariaLabel ?? placeholder}
-                        dir={isRtl ? "rtl" : "ltr"}
-                        style={{
-                            position: "fixed",
-                            top: position?.top ?? 0,
-                            left: position?.left ?? 0,
-                            width: position?.width ?? buttonRef.current?.offsetWidth,
-                            visibility: position ? "visible" : "hidden",
-                        }}
-                        className="z-[160] max-h-64 overflow-y-auto rounded-xl border border-slate-200 bg-white p-1.5 text-sm text-slate-900 shadow-2xl shadow-black/50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100"
-                    >
-                        {options.length === 0 && (
-                            <div className="px-3 py-2.5 text-slate-500 dark:text-slate-400">
-                                {placeholder}
-                            </div>
-                        )}
-
-                        {options.map((option, index) => {
-                            const isSelected = option.value === value;
-                            const isActive = index === activeIndex;
-
-                            return (
-                                <div
-                                    key={option.value}
-                                    id={`${listId}-${index}`}
-                                    role="option"
-                                    aria-selected={isSelected}
-                                    data-index={index}
-                                    onMouseDown={(event) => event.preventDefault()}
-                                    onMouseEnter={() => setActiveIndex(index)}
-                                    onClick={() => choose(index)}
-                                    className={`flex cursor-pointer items-center gap-2.5 rounded-lg px-3 py-2.5 text-start font-medium transition-colors duration-150 ${isActive
-                                        ? "bg-teal-600 text-white"
-                                        : isSelected
-                                            ? "text-teal-600 dark:text-teal-400"
-                                            : "text-slate-900 dark:text-slate-100"
-                                        }`}
-                                >
-                                    {option.avatar && (
-                                        <PayerAvatar
-                                            name={option.avatar.name}
-                                            logoUrl={option.avatar.logoUrl}
-                                            size="sm"
-                                        />
-                                    )}
-                                    <span className="min-w-0 flex-1 truncate">{option.label}</span>
-                                    {isSelected && <Check className="h-4 w-4 shrink-0" />}
-                                </div>
-                            );
-                        })}
-                    </div>,
-                    document.body,
-                )}
-        </span>
-    );
-}
-
-/* ------------------------------------------------------------------ */
-/* row actions menu                                                    */
-/* ------------------------------------------------------------------ */
-
-function RowActions({
-    policy,
-    t,
-    isRtl,
-    onEdit,
-    onDuplicate,
-    onToggleStatus,
-    onDelete,
-}: {
-    policy: PolicyRow;
-    t: Messages;
-    isRtl: boolean;
-    onEdit: () => void;
-    onDuplicate: () => void;
-    onToggleStatus: () => void;
-    onDelete: () => void;
-}) {
-    const [open, setOpen] = useState(false);
-    const [position, setPosition] = useState<{ top: number; left: number } | null>(null);
-    const buttonRef = useRef<HTMLButtonElement>(null);
-    const menuRef = useRef<HTMLDivElement>(null);
-
-    const reposition = useCallback(() => {
-        const button = buttonRef.current;
-        const menu = menuRef.current;
-
-        if (!button || !menu) return;
-
-        const rect = button.getBoundingClientRect();
-        const width = menu.offsetWidth;
-        const height = menu.offsetHeight;
-        const margin = 8;
-        const gap = 8;
-
-        let left = isRtl ? rect.left : rect.right - width;
-
-        left = Math.min(Math.max(margin, left), window.innerWidth - width - margin);
-
-        const spaceBelow = window.innerHeight - rect.bottom - margin;
-        const spaceAbove = rect.top - margin;
-
-        let top =
-            height + gap <= spaceBelow || spaceBelow >= spaceAbove
-                ? rect.bottom + gap
-                : rect.top - height - gap;
-
-        top = Math.min(Math.max(margin, top), Math.max(margin, window.innerHeight - height - margin));
-
-        setPosition({ top, left });
-    }, [isRtl]);
-
-    useLayoutEffect(() => {
-        if (open) reposition();
-    }, [open, reposition]);
-
-    useEffect(() => {
-        if (!open) {
-            setPosition(null);
-            return;
-        }
-
-        const onPointerDown = (event: MouseEvent | TouchEvent) => {
-            const target = event.target as Node;
-
-            if (menuRef.current?.contains(target) || buttonRef.current?.contains(target)) return;
-
-            setOpen(false);
-        };
-
-        const onKeyDown = (event: KeyboardEvent) => {
-            if (event.key === "Escape") {
-                setOpen(false);
-                buttonRef.current?.focus();
-            }
-        };
-
-        const onViewportChange = () => reposition();
-
-        document.addEventListener("mousedown", onPointerDown);
-        document.addEventListener("touchstart", onPointerDown);
-        document.addEventListener("keydown", onKeyDown);
-        window.addEventListener("resize", onViewportChange);
-        window.addEventListener("scroll", onViewportChange, true);
-
-        return () => {
-            document.removeEventListener("mousedown", onPointerDown);
-            document.removeEventListener("touchstart", onPointerDown);
-            document.removeEventListener("keydown", onKeyDown);
-            window.removeEventListener("resize", onViewportChange);
-            window.removeEventListener("scroll", onViewportChange, true);
-        };
-    }, [open, reposition]);
-
-    const choose = (handler: () => void) => {
-        setOpen(false);
-        handler();
+function initialForm(mode: FormMode, source: PolicyRow | null, providerId: string, t: Messages): PolicyInput {
+    const copy = mode === "duplicate";
+    return {
+        providerId: source?.providerId ?? providerId,
+        nameEn: source ? (copy ? `${source.nameEn.slice(0, 110)}${t.copySuffix}` : source.nameEn) : "",
+        nameAr: source?.nameAr ?? "",
+        policyNumber: copy ? "" : source?.policyNumber ?? "",
+        networkName: source?.networkName ?? "",
+        copayType: source?.copayType ?? "PERCENTAGE",
+        // Auto-seeded classes must be reviewed: the co-pay starts empty until the admin enters it.
+        copayValue: source && source.rulesConfigured ? source.copayValue : "",
+        maxPatientShare: source?.maxPatientShare ?? "",
+        isActive: copy ? false : source?.isActive ?? true,
+        preApprovalConsultation: source?.preApprovalConsultation ?? false,
+        preApprovalServices: source?.preApprovalServices ?? true,
+        excludedClinicIds: source?.excludedClinicIds ?? [],
     };
-
-    const itemBase =
-        "flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-start font-medium transition-colors duration-150 focus:outline-none";
-
-    return (
-        <>
-            <button
-                ref={buttonRef}
-                type="button"
-                aria-label={t.rowActions}
-                aria-haspopup="menu"
-                aria-expanded={open}
-                onClick={() => setOpen((value) => !value)}
-                className={`grid h-11 w-11 place-items-center rounded-lg border text-slate-600 transition-colors duration-150 focus:outline-none focus:ring-2 focus:ring-teal-500 dark:text-slate-300 ${open
-                    ? "border-teal-500 bg-teal-600/10 text-teal-400"
-                    : "border-transparent hover:bg-slate-100 dark:hover:bg-slate-800"
-                    }`}
-            >
-                <MoreHorizontal className="h-5 w-5" />
-            </button>
-
-            {open &&
-                createPortal(
-                    <div
-                        ref={menuRef}
-                        role="menu"
-                        dir={isRtl ? "rtl" : "ltr"}
-                        style={{
-                            position: "fixed",
-                            top: position?.top ?? 0,
-                            left: position?.left ?? 0,
-                            visibility: position ? "visible" : "hidden",
-                        }}
-                        className={`z-[150] w-[240px] max-w-[calc(100vw-16px)] rounded-xl border border-slate-200 bg-white p-2 text-sm text-slate-900 shadow-2xl shadow-black/50 transition-opacity duration-150 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100 ${position ? "opacity-100" : "opacity-0"
-                            }`}
-                    >
-                        <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => choose(onEdit)}
-                            className={`${itemBase} hover:bg-teal-600/10 hover:text-teal-600 focus:bg-teal-600/10 focus:text-teal-600 dark:hover:text-teal-400 dark:focus:text-teal-400`}
-                        >
-                            <Pencil className="h-5 w-5 shrink-0" strokeWidth={1.6} />
-                            {t.menuEdit}
-                        </button>
-
-                        <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => choose(onDuplicate)}
-                            className={`${itemBase} hover:bg-teal-600/10 hover:text-teal-600 focus:bg-teal-600/10 focus:text-teal-600 dark:hover:text-teal-400 dark:focus:text-teal-400`}
-                        >
-                            <Copy className="h-5 w-5 shrink-0" strokeWidth={1.6} />
-                            {t.menuDuplicate}
-                        </button>
-
-                        <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => choose(onToggleStatus)}
-                            className={`${itemBase} ${policy.isActive
-                                ? "text-amber-600 hover:bg-amber-500/10 focus:bg-amber-500/10 dark:text-amber-400"
-                                : "text-teal-600 hover:bg-teal-600/10 focus:bg-teal-600/10 dark:text-teal-400"
-                                }`}
-                        >
-                            <Power className="h-5 w-5 shrink-0" strokeWidth={1.6} />
-                            {policy.isActive ? t.menuDeactivate : t.menuActivate}
-                        </button>
-
-                        <div className="my-2 h-px bg-slate-200 dark:bg-slate-700/70" />
-
-                        <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => choose(onDelete)}
-                            className={`${itemBase} text-rose-400 hover:bg-rose-500/10 focus:bg-rose-500/10`}
-                        >
-                            <Trash2 className="h-5 w-5 shrink-0" strokeWidth={1.6} />
-                            {t.menuDelete}
-                        </button>
-                    </div>,
-                    document.body,
-                )}
-        </>
-    );
 }
 
-/* ------------------------------------------------------------------ */
-/* create / edit / duplicate modal                                     */
-/* ------------------------------------------------------------------ */
-
-function PolicyModal({
-    mode,
-    policy,
-    providers,
-    existingNumbers,
-    t,
-    isRtl,
-    onClosed,
-    onSubmit,
+function ClassModal({
+    mode, source, draft, serverErrors, gated, defaultProviderId, lockPayer, providers, clinics, rows, t, isRtl, onClosed, onSubmit,
 }: {
-    mode: "create" | "edit" | "duplicate";
-    policy: PolicyRow | null;
+    mode: FormMode;
+    source: PolicyRow | null;
+    draft?: PolicyInput;
+    serverErrors?: FormErrors;
+    /** Opened from the toggle of a class whose rules are not configured: saving also switches the class on. */
+    gated: boolean;
+    defaultProviderId: string;
+    lockPayer: boolean;
     providers: PolicyProviderOption[];
-    /** Map of `${providerId}|${POLICY_NUMBER}` → policy id (unique per payer). */
-    existingNumbers: Map<string, string>;
+    clinics: PolicyClinicOption[];
+    rows: PolicyRow[];
     t: Messages;
     isRtl: boolean;
     onClosed: () => void;
     onSubmit: (input: PolicyInput) => void;
 }) {
-    const { entered, requestClose } = useModalTransition(onClosed);
-    const baseId = useId();
-    const isEdit = mode === "edit";
-    const isDuplicate = mode === "duplicate";
+    const [form, setForm] = useState<PolicyInput>(() => {
+        if (draft) return draft;
+        const value = initialForm(mode, source, defaultProviderId, t);
+        // New classes under a non-operational payer start inactive.
+        if (mode === "create" && providers.some((p) => p.id === value.providerId && !p.isOperational)) value.isActive = false;
+        if (gated && mode === "edit") value.isActive = true;
+        return value;
+    });
+    const [errors, setErrors] = useState<FormErrors>(serverErrors ?? {});
+    const [showDetails, setShowDetails] = useState(mode !== "edit" || Boolean(draft));
+    const set = <K extends keyof PolicyInput>(key: K, value: PolicyInput[K]) => {
+        setForm((current) => ({ ...current, [key]: value }));
+        setErrors({});
+    };
 
-    const [providerId, setProviderId] = useState(policy?.providerId ?? "");
-    const [nameEn, setNameEn] = useState(
-        policy ? (isDuplicate ? `${policy.nameEn.slice(0, 112)}${t.copySuffix}` : policy.nameEn) : "",
-    );
-    // A duplicate must never inherit the source's contract number.
-    const [policyNumber, setPolicyNumber] = useState(isDuplicate ? "" : (policy?.policyNumber ?? ""));
-    const [copayType, setCopayType] = useState<PolicyCopayTypeValue>(policy?.copayType ?? "PERCENTAGE");
-    const [copayValue, setCopayValue] = useState(policy ? formatNumber(policy.copayValue) : "");
-    const [maxShare, setMaxShare] = useState(policy?.maxPatientShare ? formatNumber(policy.maxPatientShare) : "");
-    const [expiry, setExpiry] = useState(policy?.expiryDate ?? "");
-    // Duplicates start inactive until the admin confirms the new contract.
-    const [isActive, setIsActive] = useState(isDuplicate ? false : (policy?.isActive ?? true));
-    const [errors, setErrors] = useState<FormErrors>({});
-
-    const nameRef = useRef<HTMLInputElement>(null);
-    const numberRef = useRef<HTMLInputElement>(null);
-
-    useEffect(() => {
-        const timer = window.setTimeout(
-            () => (isDuplicate ? numberRef.current : nameRef.current)?.focus(),
-            60,
+    const provider = providers.find((p) => p.id === form.providerId);
+    const isPercentage = form.copayType === "PERCENTAGE";
+    const name = (item: { nameEn: string; nameAr: string }) => (isRtl ? item.nameAr || item.nameEn : item.nameEn);
+    const shownClinics = clinics.filter((c) => c.isActive || form.excludedClinicIds.includes(c.id));
+    const duplicate =
+        form.policyNumber.trim() !== "" &&
+        rows.some((r) => r.providerId === form.providerId && r.policyNumber === form.policyNumber.trim() && !(mode === "edit" && r.id === source?.id));
+    const networkDuplicate =
+        normalizeNetwork(form.networkName) !== "" &&
+        rows.some(
+            (r) =>
+                r.providerId === form.providerId &&
+                normalizeNetwork(r.networkName) === normalizeNetwork(form.networkName) &&
+                !(mode === "edit" && r.id === source?.id),
         );
+    const payerOptions = providers.filter((p) => mode === "edit" || lockPayer || p.isOperational || p.id === form.providerId);
 
-        return () => window.clearTimeout(timer);
-    }, [isDuplicate]);
+    const title =
+        mode === "edit"
+            ? `${t.rulesTitle} — ${form.nameEn}${form.networkName ? ` (${form.networkName})` : ""}`
+            : mode === "duplicate" ? t.duplicateTitle : t.createTitle;
+    const subtitle =
+        mode === "edit" && provider ? `${name(provider)} · ${t.providerCode}: ${provider.providerCode ?? "—"}` : t.createSubtitle;
 
-    const providerOptions = useMemo<DropdownOption[]>(
-        () =>
-            providers
-                .filter((provider) => provider.isActive || provider.id === policy?.providerId)
-                .map((provider) => ({
-                    value: provider.id,
-                    label: isRtl ? provider.nameAr || provider.nameEn : provider.nameEn,
-                    avatar: { name: provider.nameEn, logoUrl: provider.logoUrl },
-                })),
-        [providers, policy?.providerId, isRtl],
-    );
-
-    const clearError = (key: keyof FormErrors) =>
-        setErrors((current) => (current[key] ? { ...current, [key]: undefined } : current));
-
-    const isPercentage = copayType === "PERCENTAGE";
-
-    // Live checks for the policy number field.
-    const trimmedNumber = policyNumber.trim();
-    const owner =
-        trimmedNumber && providerId ? existingNumbers.get(numberKey(providerId, trimmedNumber)) : undefined;
-    const liveDuplicate = owner !== undefined && !(isEdit && owner === policy?.id);
-    const duplicateRequired = isDuplicate && trimmedNumber === "";
-
-    const numberError =
-        errors.policyNumber ??
-        (liveDuplicate
-            ? t.errPolicyDuplicate
-            : duplicateRequired
-                ? t.errDuplicateNumberRequired
-                : undefined);
-    const numberInvalid = Boolean(numberError);
-
-    function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    function submit(event: FormEvent, close: () => void) {
         event.preventDefault();
-
+        const value: PolicyInput = {
+            ...form,
+            nameEn: form.nameEn.trim().replace(/\s+/g, " "),
+            nameAr: form.nameAr.trim(),
+            policyNumber: form.policyNumber.trim(),
+            networkName: form.networkName.trim(),
+            maxPatientShare: isPercentage ? form.maxPatientShare : "",
+        };
         const next: FormErrors = {};
-        const number = policyNumber.trim().toUpperCase();
-        const name = nameEn.trim().replace(/\s+/g, " ");
-        const valueText = copayValue.trim();
-        const maxText = maxShare.trim();
-
-        if (!providerId || !providers.some((provider) => provider.id === providerId)) {
-            next.providerId = t.errProvider;
-        }
-
-        if (name.length < 2 || name.length > 120 || /[<>]/.test(name)) next.nameEn = t.errName;
-
-        if (!number) {
-            next.policyNumber = isDuplicate ? t.errDuplicateNumberRequired : t.errPolicyNumberRequired;
-        } else if (!/^[A-Z0-9][A-Z0-9._/-]{2,59}$/.test(number)) {
-            next.policyNumber = t.errPolicyNumber;
-        } else if (providerId) {
-            const taken = existingNumbers.get(numberKey(providerId, number));
-
-            if (taken !== undefined && !(isEdit && taken === policy?.id)) {
-                next.policyNumber = t.errPolicyDuplicate;
-            }
-        }
-
-        if (!/^\d{1,10}(\.\d{1,2})?$/.test(valueText)) {
-            next.copayValue = t.errCopay;
-        } else if (isPercentage && Number(valueText) > 100) {
-            next.copayValue = t.errPercent;
-        }
-
-        if (isPercentage && maxText && (!/^\d{1,10}(\.\d{1,2})?$/.test(maxText) || Number(maxText) <= 0)) {
-            next.maxPatientShare = t.errMax;
-        }
-
-        if (expiry && !/^\d{4}-\d{2}-\d{2}$/.test(expiry)) {
-            next.expiryDate = t.errExpiry;
-        } else if (expiry && isActive && isExpired(expiry)) {
-            next.expiryDate = t.errExpiredActive;
-        }
+        const amount = /^\d{1,10}(\.\d{1,2})?$/;
+        if (!provider) next.providerId = t.errPayer;
+        if (value.nameEn.length < 2 || /[<>]/.test(value.nameEn + value.nameAr)) next.nameEn = t.errName;
+        if (value.policyNumber && !/^[A-Z0-9][A-Z0-9._/-]{2,59}$/.test(value.policyNumber)) next.policyNumber = t.errNumber;
+        else if (duplicate) next.policyNumber = t.errDuplicate;
+        if (!value.networkName) next.networkName = t.errNetworkRequired;
+        else if (!/^[\p{L}\p{N}][\p{L}\p{M}\p{N}\s._-]{0,39}$/u.test(value.networkName)) next.networkName = t.errNetwork;
+        else if (networkDuplicate) next.networkName = t.errNetworkDuplicate;
+        const detailsInvalid = Object.keys(next).length > 0;
+        if (!amount.test(value.copayValue) || (isPercentage && Number(value.copayValue) > 100)) next.copayValue = t.errCopay;
+        if (value.maxPatientShare && (!amount.test(value.maxPatientShare) || Number(value.maxPatientShare) <= 0)) next.maxPatientShare = t.errMax;
+        const wasActive = mode === "edit" && Boolean(source?.isActive);
+        if (value.isActive && !wasActive && provider && !provider.isOperational) next.isActive = t.codes.PAYER_INACTIVE;
 
         setErrors(next);
-
-        if (Object.values(next).some(Boolean)) {
-            if (next.policyNumber && !next.providerId && !next.nameEn) numberRef.current?.focus();
-            return;
-        }
-
-        onSubmit({
-            providerId,
-            nameEn: name,
-            nameAr: isDuplicate ? (policy?.nameAr ?? null) : (policy?.nameAr ?? undefined),
-            policyNumber: number,
-            copayType,
-            copayValue: valueText,
-            maxPatientShare: isPercentage && maxText ? maxText : null,
-            expiryDate: expiry || null,
-            isActive,
-        });
-
-        requestClose();
+        if (detailsInvalid) setShowDetails(true);
+        if (Object.keys(next).length) return;
+        onSubmit(value);
+        close();
     }
 
-    const suffixBox =
-        "flex h-12 min-w-14 items-center justify-center border-s border-slate-200 bg-slate-50 px-3 text-sm font-semibold text-slate-600 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300";
-    const groupBase =
-        "flex h-12 w-full overflow-hidden rounded-lg border bg-white transition-colors duration-150 focus-within:border-teal-500 focus-within:ring-2 focus-within:ring-teal-500/20 dark:bg-slate-950/60";
+    const sectionTitle = "mb-3 text-base font-bold text-slate-900 dark:text-white";
+    const checkbox = "h-5 w-5 shrink-0 accent-teal-600";
 
     return (
-        <div
-            className={`fixed inset-0 z-[100] flex items-center justify-center overflow-y-auto bg-slate-900/40 p-3 -sm transition-opacity duration-200 ease-out motion-reduce:transition-none dark:bg-slate-950/80 sm:p-6 ${entered ? "opacity-100" : "opacity-0"
-                }`}
-            onMouseDown={(event) => {
-                if (event.target === event.currentTarget) requestClose();
-            }}
-        >
-            <section
-                role="dialog"
-                aria-modal="true"
-                aria-labelledby={`${baseId}-title`}
-                dir={isRtl ? "rtl" : "ltr"}
-                className={`my-auto w-full max-w-[640px] overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl shadow-black/60 transition-all duration-200 ease-out motion-reduce:transition-none dark:border-slate-700 dark:bg-slate-900 ${entered ? "translate-y-0 scale-100 opacity-100" : "translate-y-2 scale-95 opacity-0"
-                    }`}
-            >
-                <form noValidate onSubmit={handleSubmit}>
-                    <div className="flex items-start justify-between gap-4 px-5 pb-3 pt-5 sm:px-7 sm:pt-6">
-                        <div className="min-w-0">
-                            <h2
-                                id={`${baseId}-title`}
-                                className="text-xl font-extrabold text-slate-900 dark:text-white sm:text-2xl"
-                            >
-                                {isEdit ? t.modalEdit : isDuplicate ? t.modalDuplicate : t.modalCreate}
-                            </h2>
-                            <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-300">
-                                {isDuplicate ? t.modalDuplicateDesc : t.modalDesc}
+        <Modal title={title} subtitle={subtitle} isRtl={isRtl} closeLabel={t.close} onClosed={onClosed}>
+            {(close) => (
+                <form noValidate onSubmit={(event) => submit(event, close)}>
+                    <div className="max-h-[calc(100dvh-250px)] divide-y divide-slate-200 overflow-y-auto border-t border-slate-200 px-6 dark:divide-slate-800 dark:border-slate-800 sm:px-8">
+                        {gated && (
+                            <p role="status" className="flex items-start gap-2 py-4 text-sm font-medium text-amber-600 dark:text-amber-400">
+                                <Info className="mt-0.5 h-4 w-4 shrink-0" />{t.gatedNote}
                             </p>
-                        </div>
-
-                        <button
-                            type="button"
-                            aria-label={t.close}
-                            onClick={requestClose}
-                            className="rounded-lg p-2 text-slate-600 transition-colors duration-150 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
-                        >
-                            <X className="h-6 w-6" />
-                        </button>
-                    </div>
-
-                    <div className="max-h-[calc(100dvh-220px)] space-y-5 overflow-y-auto px-5 pb-5 pt-2 sm:px-7">
-                        <Field id={`${baseId}-payer`} label={t.payer} error={errors.providerId}>
-                            <Dropdown
-                                id={`${baseId}-payer`}
-                                value={providerId}
-                                onChange={(value) => {
-                                    setProviderId(value);
-                                    clearError("providerId");
-                                    clearError("policyNumber");
-                                }}
-                                options={providerOptions}
-                                placeholder={providerOptions.length === 0 ? t.noPayers : t.payerPlaceholder}
-                                ariaLabel={t.payer}
-                                icon={Building2}
-                                isRtl={isRtl}
-                                invalid={Boolean(errors.providerId)}
-                            />
-                        </Field>
-
-                        <Field id={`${baseId}-name`} label={t.planName} error={errors.nameEn}>
-                            <input
-                                ref={nameRef}
-                                id={`${baseId}-name`}
-                                value={nameEn}
-                                onChange={(event) => {
-                                    setNameEn(event.target.value);
-                                    clearError("nameEn");
-                                }}
-                                maxLength={120}
-                                autoComplete="off"
-                                placeholder={t.planPlaceholder}
-                                aria-invalid={Boolean(errors.nameEn)}
-                                className={`${baseInput} ${errors.nameEn ? "border-rose-500" : ""}`}
-                            />
-                        </Field>
-
-                        <div className="grid grid-cols-1 gap-5 sm:grid-cols-[1.6fr_1fr]">
-                            <Field
-                                id={`${baseId}-number`}
-                                label={t.policyNumber}
-                                required
-                                error={numberError}
-                            >
-                                <input
-                                    ref={numberRef}
-                                    id={`${baseId}-number`}
-                                    dir="ltr"
-                                    value={policyNumber}
-                                    onChange={(event) => {
-                                        setPolicyNumber(event.target.value.toUpperCase());
-                                        clearError("policyNumber");
-                                    }}
-                                    maxLength={60}
-                                    autoComplete="off"
-                                    spellCheck={false}
-                                    placeholder={t.policyPlaceholder}
-                                    aria-invalid={numberInvalid}
-                                    aria-required="true"
-                                    className={`${baseInput} ${isRtl ? "text-end" : ""} ${numberInvalid
-                                        ? "border-rose-500 bg-rose-500/5 focus:border-rose-500 focus:ring-rose-500/20"
-                                        : ""
-                                        }`}
-                                />
-                            </Field>
-
-                            <Field
-                                id={`${baseId}-expiry`}
-                                label={t.expiry}
-                                hint={t.optional}
-                                error={errors.expiryDate}
-                            >
-                                <span className="relative block">
-                                    <input
-                                        id={`${baseId}-expiry`}
-                                        type="date"
-                                        dir="ltr"
-                                        value={expiry}
-                                        min="2000-01-01"
-                                        max="2100-12-31"
-                                        onChange={(event) => {
-                                            setExpiry(event.target.value);
-                                            clearError("expiryDate");
-                                        }}
-                                        aria-invalid={Boolean(errors.expiryDate)}
-                                        className={`${baseInput} pe-9 dark:[color-scheme:dark] ${errors.expiryDate ? "border-rose-500" : ""}`}
-                                    />
-                                </span>
-                            </Field>
-                        </div>
-                        <p className="-mt-3 text-xs text-slate-500 dark:text-slate-400">{t.nphiesHelp}</p>
-
-                        <fieldset className="rounded-xl border border-slate-200 p-4 dark:border-slate-700/70 sm:p-5">
-                            <legend className="px-2 text-base font-bold text-slate-900 dark:text-slate-100">
-                                {t.financial}
-                            </legend>
-
-                            <div role="radiogroup" aria-label={t.financial} className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                                {(
-                                    [
-                                        { value: "PERCENTAGE", label: t.percentage },
-                                        { value: "FIXED_AMOUNT", label: t.fixedAmount },
-                                    ] as const
-                                ).map((option) => {
-                                    const selected = copayType === option.value;
-
-                                    return (
-                                        <button
-                                            key={option.value}
-                                            type="button"
-                                            role="radio"
-                                            aria-checked={selected}
-                                            onClick={() => {
-                                                setCopayType(option.value);
-                                                clearError("copayValue");
-                                                clearError("maxPatientShare");
-                                            }}
-                                            className={`flex h-12 items-center gap-3 rounded-lg border px-4 text-sm font-semibold transition-colors duration-150 focus:outline-none focus:ring-2 focus:ring-teal-500 ${selected
-                                                ? "border-teal-500 bg-teal-600/10 text-teal-600 dark:text-teal-300"
-                                                : "border-slate-200 text-slate-700 hover:border-teal-500/60 dark:border-slate-700 dark:text-slate-300"
-                                                }`}
-                                        >
-                                            <span
-                                                className={`grid h-5 w-5 shrink-0 place-items-center rounded-full border-2 transition-colors duration-150 ${selected ? "border-teal-500" : "border-slate-400 dark:border-slate-500"
-                                                    }`}
-                                            >
-                                                <span
-                                                    className={`h-2.5 w-2.5 rounded-full bg-teal-500 transition-transform duration-150 ${selected ? "scale-100" : "scale-0"
-                                                        }`}
-                                                />
-                                            </span>
-                                            {option.label}
-                                        </button>
-                                    );
-                                })}
-                            </div>
-
-                            <div
-                                className={`mt-4 grid grid-cols-1 gap-4 ${isPercentage ? "sm:grid-cols-2" : ""}`}
-                            >
-                                <Field id={`${baseId}-copay`} label={t.copayValue} error={errors.copayValue}>
-                                    <div
-                                        dir="ltr"
-                                        className={`${groupBase} ${errors.copayValue ? "border-rose-500" : "border-slate-200 dark:border-slate-700"}`}
-                                    >
-                                        <input
-                                            id={`${baseId}-copay`}
-                                            inputMode="decimal"
-                                            value={copayValue}
-                                            onChange={(event) => {
-                                                setCopayValue(sanitizeDecimal(event.target.value));
-                                                clearError("copayValue");
-                                            }}
-                                            autoComplete="off"
-                                            placeholder="0"
-                                            aria-invalid={Boolean(errors.copayValue)}
-                                            className="h-full min-w-0 flex-1 bg-transparent px-3 text-sm text-slate-900 outline-none placeholder:text-slate-500 dark:text-slate-100"
+                        )}
+                        <div className="py-5">
+                            <button type="button" aria-expanded={showDetails} onClick={() => setShowDetails((v) => !v)} className="flex w-full items-center justify-between text-base font-bold">
+                                {t.details}
+                                <ChevronDown className={`h-4 w-4 transition-transform duration-150 ${showDetails ? "rotate-180" : ""}`} />
+                            </button>
+                            {showDetails && (
+                                <div className="mt-4 grid gap-4 sm:grid-cols-2">
+                                    <div className="sm:col-span-2">
+                                        <p className="mb-2 text-sm font-semibold">{t.payer}</p>
+                                        <Dropdown
+                                            label={t.selectPayer}
+                                            value={form.providerId}
+                                            disabled={mode === "edit" || lockPayer}
+                                            invalid={Boolean(errors.providerId)}
+                                            onChange={(v) => set("providerId", v)}
+                                            options={payerOptions.map((p) => ({ value: p.id, label: name(p), badge: { seed: p.nphiesPayerId ?? p.id, name: p.nameEn } }))}
                                         />
-                                        <span className={suffixBox}>{isPercentage ? "%" : t.sar}</span>
+                                        {errors.providerId && <p role="alert" className="mt-1 text-xs text-rose-500">{errors.providerId}</p>}
                                     </div>
-                                </Field>
+                                    <Field label={t.planName} error={errors.nameEn}>
+                                        <input value={form.nameEn} maxLength={120} placeholder="Corporate Plan A" aria-invalid={Boolean(errors.nameEn)} onChange={(e) => set("nameEn", e.target.value)} className={inputClass} />
+                                    </Field>
+                                    <Field label={t.planNameAr} hint={t.optional}>
+                                        <input dir="rtl" value={form.nameAr} maxLength={120} onChange={(e) => set("nameAr", e.target.value)} className={inputClass} />
+                                    </Field>
+                                    <Field label={t.network} helper={t.networkHelp} error={errors.networkName ?? (networkDuplicate ? t.errNetworkDuplicate : undefined)}>
+                                        <input dir="ltr" value={form.networkName} maxLength={40} autoComplete="off" spellCheck={false} placeholder="NW2" aria-invalid={Boolean(errors.networkName) || networkDuplicate} onChange={(e) => set("networkName", e.target.value.toUpperCase())} className={inputClass} />
+                                    </Field>
+                                    <Field label={t.internalCode} error={errors.policyNumber ?? (duplicate ? t.errDuplicate : undefined)}>
+                                        <input dir="ltr" value={form.policyNumber} maxLength={60} autoComplete="off" spellCheck={false} placeholder="CLS-001" aria-invalid={Boolean(errors.policyNumber) || duplicate} onChange={(e) => set("policyNumber", e.target.value.toUpperCase())} className={inputClass} />
+                                    </Field>
+                                </div>
+                            )}
+                        </div>
 
+                        <div className="py-5">
+                            <h3 className={sectionTitle}>{t.copaySettings}</h3>
+                            <div role="radiogroup" aria-label={t.copaySettings} className="mb-4 grid grid-cols-2 gap-3">
+                                {([["PERCENTAGE", t.percentage], ["FIXED_AMOUNT", t.fixedAmount]] as const).map(([value, label]) => (
+                                    <button key={value} type="button" role="radio" aria-checked={form.copayType === value}
+                                        onClick={() => { if (form.copayType !== value) setForm((c) => ({ ...c, copayType: value, copayValue: "", maxPatientShare: "" })); setErrors({}); }}
+                                        className={`h-11 rounded-lg border text-sm font-semibold transition-colors duration-150 ${form.copayType === value ? "border-teal-500 bg-teal-600/10 text-teal-600 dark:text-teal-300" : "border-slate-200 hover:border-teal-500/60 dark:border-slate-700"}`}>
+                                        {label}
+                                    </button>
+                                ))}
+                            </div>
+                            <div className="grid gap-4 sm:grid-cols-2">
+                                <Field label={isPercentage ? t.defaultCopay : t.fixedCopay} error={errors.copayValue}>
+                                    <input dir="ltr" inputMode="decimal" value={form.copayValue} placeholder={isPercentage ? "20" : "50"} aria-invalid={Boolean(errors.copayValue)} onChange={(e) => set("copayValue", cleanDecimal(e.target.value))} className={inputClass} />
+                                </Field>
                                 {isPercentage && (
-                                    <Field
-                                        id={`${baseId}-max`}
-                                        label={t.maxShare}
-                                        hint={t.optional}
-                                        error={errors.maxPatientShare}
-                                    >
-                                        <div
-                                            dir="ltr"
-                                            className={`${groupBase} ${errors.maxPatientShare ? "border-rose-500" : "border-slate-200 dark:border-slate-700"}`}
-                                        >
-                                            <input
-                                                id={`${baseId}-max`}
-                                                inputMode="decimal"
-                                                value={maxShare}
-                                                onChange={(event) => {
-                                                    setMaxShare(sanitizeDecimal(event.target.value));
-                                                    clearError("maxPatientShare");
-                                                }}
-                                                autoComplete="off"
-                                                placeholder="150"
-                                                aria-invalid={Boolean(errors.maxPatientShare)}
-                                                className="h-full min-w-0 flex-1 bg-transparent px-3 text-sm text-slate-900 outline-none placeholder:text-slate-500 dark:text-slate-100"
-                                            />
-                                            <span className={suffixBox}>{t.sar}</span>
-                                        </div>
+                                    <Field label={t.maxCopay} hint={t.optional} error={errors.maxPatientShare}>
+                                        <input dir="ltr" inputMode="decimal" value={form.maxPatientShare} placeholder="75" aria-invalid={Boolean(errors.maxPatientShare)} onChange={(e) => set("maxPatientShare", cleanDecimal(e.target.value))} className={inputClass} />
                                     </Field>
                                 )}
                             </div>
-                        </fieldset>
+                            {isPercentage && Number(form.maxPatientShare) > 0 && (
+                                <p className="mt-3 text-sm text-teal-600 dark:text-teal-300">{t.capped(form.maxPatientShare)}</p>
+                            )}
+                        </div>
 
-                        <div className="flex items-start gap-4">
-                            <button
-                                type="button"
-                                role="switch"
-                                aria-checked={isActive}
-                                aria-label={t.activateNow}
-                                onClick={() => {
-                                    setIsActive((value) => !value);
-                                    clearError("expiryDate");
-                                }}
-                                className={`relative mt-0.5 h-7 w-12 shrink-0 rounded-full transition-colors duration-150 focus:outline-none focus:ring-2 focus:ring-teal-500 focus:ring-offset-2 focus:ring-offset-white dark:focus:ring-offset-slate-900 ${isActive ? "bg-teal-600" : "bg-slate-300 dark:bg-slate-700"
-                                    }`}
-                            >
-                                <span
-                                    className={`absolute start-0.5 top-0.5 h-6 w-6 rounded-full bg-white shadow transition-transform duration-150 ${isActive ? "ltr:translate-x-5 rtl:-translate-x-5" : "translate-x-0"
-                                        }`}
-                                />
-                            </button>
-
-                            <div className="min-w-0">
-                                <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                                    {t.activateNow}
-                                </p>
-                                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                                    {t.activateHelp}
-                                </p>
+                        <div className="py-5">
+                            <h3 className={sectionTitle}>{t.preTitle}</h3>
+                            <div className="space-y-3">
+                                {([["preApprovalConsultation", t.preConsultCheck], ["preApprovalServices", t.preServicesCheck]] as const).map(([key, label]) => (
+                                    <label key={key} className="flex cursor-pointer items-center gap-3 text-sm">
+                                        <input type="checkbox" checked={form[key]} onChange={(e) => set(key, e.target.checked)} className={checkbox} />
+                                        {label}
+                                    </label>
+                                ))}
                             </div>
+                        </div>
+
+                        <div className="py-5">
+                            <h3 className={sectionTitle}>{t.clinicTitle}</h3>
+                            {shownClinics.length === 0 ? (
+                                <p className="text-sm text-slate-500">{t.noClinics}</p>
+                            ) : (
+                                <ul className="divide-y divide-slate-200 rounded-xl border border-slate-200 px-4 dark:divide-slate-800 dark:border-slate-800">
+                                    {shownClinics.map((clinic) => {
+                                        const out = form.excludedClinicIds.includes(clinic.id);
+                                        return (
+                                            <li key={clinic.id}>
+                                                <label className="flex cursor-pointer items-center gap-3 py-3 text-sm">
+                                                    <input type="checkbox" checked={!out} className={checkbox}
+                                                        onChange={() => set("excludedClinicIds", out ? form.excludedClinicIds.filter((id) => id !== clinic.id) : [...form.excludedClinicIds, clinic.id])} />
+                                                    <span className="min-w-0 flex-1 truncate">{name(clinic)}</span>
+                                                    <span className={`rounded-full px-2.5 py-1 text-xs font-semibold transition-colors duration-150 ${out ? "bg-rose-500/10 text-rose-500" : "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"}`}>
+                                                        {out ? t.excluded : t.included}
+                                                    </span>
+                                                </label>
+                                            </li>
+                                        );
+                                    })}
+                                </ul>
+                            )}
+                        </div>
+
+                        <div className="py-5">
+                            <div className="flex items-center justify-between gap-4">
+                                <span className="text-sm font-semibold">{t.activateNow}</span>
+                                <Toggle checked={form.isActive} onChange={() => set("isActive", !form.isActive)} label={t.activateNow} />
+                            </div>
+                            {errors.isActive && <p role="alert" className="mt-2 text-xs text-rose-500">{errors.isActive}</p>}
+                            <p className="mt-4 flex items-center justify-center gap-2 text-center text-xs text-slate-500"><Info className="h-4 w-4 shrink-0" />{t.footerNote}</p>
                         </div>
                     </div>
 
-                    <div className="flex flex-col-reverse gap-3 border-t border-slate-200 px-5 py-4 dark:border-slate-800 sm:flex-row sm:justify-end sm:px-7">
-                        <button
-                            type="button"
-                            onClick={requestClose}
-                            className={`${outlineButton} h-11 px-6`}
-                        >
-                            {t.cancel}
-                        </button>
-                        <button type="submit" className={`${tealButton} h-11 px-6`}>
-                            {isEdit ? t.saveChanges : t.save}
-                        </button>
-                    </div>
+                    <footer className="flex flex-col-reverse gap-3 border-t border-slate-200 px-6 py-4 dark:border-slate-800 sm:flex-row sm:justify-end sm:px-8">
+                        <button type="button" onClick={close} className={outlineButton}>{t.cancel}</button>
+                        <button type="submit" className={primaryButton}>{t.saveClass}</button>
+                    </footer>
                 </form>
-            </section>
-        </div>
-    );
-}
-
-/* ------------------------------------------------------------------ */
-/* delete confirmation                                                 */
-/* ------------------------------------------------------------------ */
-
-function DeleteDialog({
-    policy,
-    t,
-    isRtl,
-    onClosed,
-    onConfirm,
-}: {
-    policy: PolicyRow;
-    t: Messages;
-    isRtl: boolean;
-    onClosed: () => void;
-    onConfirm: () => void;
-}) {
-    const { entered, requestClose } = useModalTransition(onClosed);
-    const titleId = useId();
-
-    return (
-        <div
-            className={`fixed inset-0 z-[100] flex items-center justify-center overflow-y-auto bg-slate-900/40 p-3 -sm transition-opacity duration-200 ease-out motion-reduce:transition-none dark:bg-slate-950/80 sm:p-6 ${entered ? "opacity-100" : "opacity-0"
-                }`}
-            onMouseDown={(event) => {
-                if (event.target === event.currentTarget) requestClose();
-            }}
-        >
-            <section
-                role="alertdialog"
-                aria-modal="true"
-                aria-labelledby={titleId}
-                dir={isRtl ? "rtl" : "ltr"}
-                className={`my-auto w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl shadow-black/60 transition-all duration-200 ease-out motion-reduce:transition-none dark:border-slate-700 dark:bg-slate-900 ${entered ? "translate-y-0 scale-100 opacity-100" : "translate-y-2 scale-95 opacity-0"
-                    }`}
-            >
-                <div className="flex items-start gap-4">
-                    <span className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-rose-500/10 text-rose-400">
-                        <Trash2 className="h-5 w-5" />
-                    </span>
-                    <div className="min-w-0">
-                        <h2 id={titleId} className="text-lg font-extrabold text-slate-900 dark:text-white">
-                            {t.deleteTitle}
-                        </h2>
-                        <p className="mt-2 break-words text-sm text-slate-600 dark:text-slate-300">
-                            {t.deleteBody(policy.nameEn)}
-                        </p>
-                    </div>
-                </div>
-
-                <div className="mt-6 flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
-                    <button type="button" onClick={requestClose} className={`${outlineButton} h-11 px-6`}>
-                        {t.cancel}
-                    </button>
-                    <button
-                        type="button"
-                        onClick={() => {
-                            onConfirm();
-                            requestClose();
-                        }}
-                        className="inline-flex h-11 items-center justify-center gap-2 rounded-lg bg-rose-600 px-6 text-sm font-semibold text-white transition-colors duration-150 hover:bg-rose-500 focus:outline-none focus:ring-2 focus:ring-rose-500 focus:ring-offset-2 focus:ring-offset-white dark:focus:ring-offset-slate-900"
-                    >
-                        <Trash2 className="h-4 w-4" />
-                        {t.deleteConfirm}
-                    </button>
-                </div>
-            </section>
-        </div>
+            )}
+        </Modal>
     );
 }
 
@@ -1610,658 +905,413 @@ function DeleteDialog({
 /* page                                                                */
 /* ------------------------------------------------------------------ */
 
-export default function PoliciesTiersPage({ initialLocale,
-}: PoliciesTiersProps) {
+type ModalState =
+    | { type: "form"; mode: FormMode; id: string | null; draft?: PolicyInput; errors?: FormErrors; gated?: boolean; nonce: number }
+    | { type: "delete"; id: string; nonce: number }
+    | null;
+type Toast = { id: number; kind: "success" | "error"; message: string };
+type StatusFilter = "ALL" | "ACTIVE" | "INACTIVE";
+
+function PoliciesView({ initialLocale }: { initialLocale: Locale }) {
     const [locale, setLocale] = useState<Locale>(initialLocale);
     const [sidebarOpen, setSidebarOpen] = useState(false);
-    const [policies, setPolicies] = useState<PolicyRow[]>([]);
+    const { rows, setBase, mutate } = useOptimisticRows<PolicyRow>();
     const [providers, setProviders] = useState<PolicyProviderOption[]>([]);
+    const [clinics, setClinics] = useState<PolicyClinicOption[]>([]);
     const [loading, setLoading] = useState(true);
-    const [loadError, setLoadError] = useState("");
+    const [loadError, setLoadError] = useState(false);
     const [query, setQuery] = useState("");
-    const [payerFilter, setPayerFilter] = useState("ALL");
-    const [statusFilter, setStatusFilter] = useState<StatusFilter>("ALL");
+    const [status, setStatus] = useState<StatusFilter>("ALL");
+    const [network, setNetwork] = useState("ALL");
+    const [payerChoice, setPayerChoice] = useState("ALL");
     const [page, setPage] = useState(1);
     const [modal, setModal] = useState<ModalState>(null);
-    const [deleteTarget, setDeleteTarget] = useState<PolicyRow | null>(null);
-    const [toasts, setToasts] = useState<ToastItem[]>([]);
+    const [toasts, setToasts] = useState<Toast[]>([]);
+    const sequence = useRef(0);
+    const searchParams = useSearchParams();
 
-    const t = messages[locale];
+    const t = locale === "ar" ? ar : en;
     const isRtl = locale === "ar";
+    const nonce = () => ++sequence.current;
+    const nameOf = (item: { nameEn: string; nameAr: string | null }) => (isRtl ? item.nameAr || item.nameEn : item.nameEn);
 
-    // Always-fresh mirrors so background tasks never read stale closures.
-    const tRef = useRef<Messages>(t);
-    const policiesRef = useRef<PolicyRow[]>([]);
-    const providersRef = useRef<PolicyProviderOption[]>([]);
-    const queueRef = useRef(new Map<string, Promise<void>>());
-    const deadIdsRef = useRef(new Set<string>());
-    const inflightRef = useRef(false);
-    const fetchedAtRef = useRef(0);
-    const toastIdRef = useRef(0);
-
-    useEffect(() => {
-        tRef.current = t;
-    }, [t]);
+    // Context: arriving through a company card's "Manage Classes" link (?payer=) pins the page to that payer.
+    // Direct access (sidebar) keeps the free "All Payers" filter.
+    const contextId = searchParams.get("payer");
+    const selected = contextId ? providers.find((p) => p.id === contextId) ?? null : null;
+    const awaitingContext = contextId !== null && selected === null && loading;
+    const showPayerFilter = selected === null && !awaitingContext;
+    const payerFilter = selected ? selected.id : providers.some((p) => p.id === payerChoice) ? payerChoice : "ALL";
 
     useEffect(() => {
-        providersRef.current = providers;
-    }, [providers]);
-
-    useLayoutEffect(() => {
         const root = document.documentElement;
-        const syncLocale = () => setLocale(root.lang === "en" ? "en" : "ar");
-
-        syncLocale();
-
-        const observer = new MutationObserver(syncLocale);
-
+        const sync = () => setLocale(root.lang === "en" ? "en" : "ar");
+        sync();
+        const observer = new MutationObserver(sync);
         observer.observe(root, { attributes: true, attributeFilter: ["lang", "dir"] });
-
         return () => observer.disconnect();
     }, []);
 
-    /* ---------------------------- toasts ---------------------------- */
+    const dismiss = useCallback((id: number) => setToasts((c) => c.filter((item) => item.id !== id)), []);
+    const notify = useCallback((kind: Toast["kind"], message: string) => {
+        const id = ++sequence.current;
+        setToasts((c) => [...c.slice(-2), { id, kind, message }]);
+        window.setTimeout(() => dismiss(id), 6000);
+        return id;
+    }, [dismiss]);
 
-    const dismissNotice = useCallback((id: number) => {
-        setToasts((current) => current.filter((item) => item.id !== id));
-    }, []);
-
-    const pushNotice = useCallback(
-        (notice: Notice): number => {
-            const id = ++toastIdRef.current;
-
-            setToasts((current) => [...current.slice(-(MAX_TOASTS - 1)), { ...notice, id }]);
-            window.setTimeout(() => dismissNotice(id), TOAST_MS);
-
-            return id;
-        },
-        [dismissNotice],
-    );
-
-    /* ------------------------ local data store ----------------------- */
-
-    // Single entry point for every local change: updates the ref synchronously
-    // (so rapid actions see the latest rows) and schedules the React render.
-    const updatePolicies = useCallback((updater: (current: PolicyRow[]) => PolicyRow[]) => {
-        const next = updater(policiesRef.current);
-
-        policiesRef.current = next;
-        setPolicies(next);
-    }, []);
-
-    // Server calls touching the same row(s) run strictly in order.
-    const enqueue = useCallback((ids: string[], task: () => Promise<void>) => {
-        const previous = Promise.all(ids.map((id) => queueRef.current.get(id) ?? Promise.resolve()));
-        const next: Promise<void> = previous
-            .then(task)
-            .catch(() => undefined)
-            .then(() => {
-                for (const id of ids) {
-                    if (queueRef.current.get(id) === next) queueRef.current.delete(id);
-                }
-            });
-
-        for (const id of ids) queueRef.current.set(id, next);
-    }, []);
-
-    /* ----------------------------- loader ---------------------------- */
-
-    const loadPolicies = useCallback(async () => {
-        if (inflightRef.current) return;
-
-        inflightRef.current = true;
-
-        const blocking = policiesRef.current.length === 0;
-
-        if (blocking) setLoading(true);
-        setLoadError("");
-
+    const load = useCallback(async () => {
+        setLoading(true);
+        setLoadError(false);
         try {
             const result = await getPoliciesAction();
-
             if (result.success && result.data) {
-                const { policies: rows, providers: providerRows } = result.data;
-
-                fetchedAtRef.current = Date.now();
-                providersRef.current = providerRows;
-                setProviders(providerRows);
-
-                updatePolicies((current) => {
-                    const local = new Map(current.map((row) => [row.id, row]));
-                    const serverIds = new Set(rows.map((row) => row.id));
-                    const pending = (id: string) => queueRef.current.has(id);
-
-                    const merged = rows.map((row) => (pending(row.id) ? (local.get(row.id) ?? row) : row));
-                    const pendingNew = current.filter((row) => pending(row.id) && !serverIds.has(row.id));
-
-                    return [...pendingNew, ...merged];
-                });
-            } else if (blocking) {
-                setLoadError(result.error ?? tRef.current.loadFailed);
-            }
+                setBase(result.data.policies);
+                setProviders(result.data.providers);
+                setClinics(result.data.clinics);
+            } else setLoadError(true);
         } catch {
-            if (blocking) setLoadError(tRef.current.loadFailed);
+            setLoadError(true);
         } finally {
-            inflightRef.current = false;
             setLoading(false);
         }
-    }, [updatePolicies]);
+    }, [setBase]);
 
-    useEffect(() => {
-        void loadPolicies();
-    }, [loadPolicies]);
+    useEffect(() => { void load(); }, [load]);
 
-    useEffect(() => {
-        const onVisible = () => {
-            if (
-                document.visibilityState === "visible" &&
-                Date.now() - fetchedAtRef.current > REFRESH_AFTER_MS
-            ) {
-                void loadPolicies();
-            }
-        };
+    const explain = (failure: Failure) =>
+        (failure.code && t.codes[failure.code]) || (locale === "en" && failure.error) || t.failed;
 
-        document.addEventListener("visibilitychange", onVisible);
-
-        return () => document.removeEventListener("visibilitychange", onVisible);
-    }, [loadPolicies]);
-
-    /* ------------------------ optimistic helpers --------------------- */
-
-    const replaceIfCurrent = useCallback(
-        (optimistic: PolicyRow, server: PolicyRow) => {
-            updatePolicies((current) =>
-                current.map((row) => (row === optimistic ? server : row)),
-            );
-        },
-        [updatePolicies],
-    );
-
-    const rollbackRow = useCallback(
-        (optimistic: PolicyRow, previous: PolicyRow, toastId: number, message: string) => {
-            dismissNotice(toastId);
-            updatePolicies((current) =>
-                current.map((row) => (row === optimistic ? previous : row)),
-            );
-            pushNotice({ kind: "error", message });
-        },
-        [dismissNotice, pushNotice, updatePolicies],
-    );
-
-    const removeFailedCreate = useCallback(
-        (id: string, toastId: number, message: string) => {
-            deadIdsRef.current.add(id);
-            dismissNotice(toastId);
-            updatePolicies((current) => current.filter((row) => row.id !== id));
-            pushNotice({ kind: "error", message });
-        },
-        [dismissNotice, pushNotice, updatePolicies],
-    );
-
-    const restoreDeletedRow = useCallback(
-        (snapshot: PolicyRow, index: number, toastId: number, message: string) => {
-            dismissNotice(toastId);
-            updatePolicies((current) => {
-                if (current.some((row) => row.id === snapshot.id)) return current;
-
-                const next = [...current];
-
-                next.splice(Math.min(index, next.length), 0, snapshot);
-
-                return next;
-            });
-            pushNotice({ kind: "error", message });
-        },
-        [dismissNotice, pushNotice, updatePolicies],
-    );
-
-    /* ----------------------------- mutations ------------------------- */
-
-    // Used by both "Create New Policy" and the duplicate workflow (the copy is a brand-new policy).
-    const createPolicy = useCallback(
-        (input: PolicyInput) => {
-            const provider = providersRef.current.find((item) => item.id === input.providerId);
-
-            if (!provider) return;
-
-            const id = newId();
-            const optimistic = buildRow(id, input, provider);
-
-            updatePolicies((current) => [optimistic, ...current]);
-            setPage(1);
-
-            const toastId = pushNotice({ kind: "success", message: tRef.current.created });
-
-            enqueue([id], async () => {
-                try {
-                    const result = await createPolicyAction({ ...input, id });
-
-                    if (result.success && result.data) {
-                        replaceIfCurrent(optimistic, result.data.policy);
-                    } else {
-                        removeFailedCreate(id, toastId, serverMessage(result, tRef.current));
-                    }
-                } catch {
-                    removeFailedCreate(id, toastId, tRef.current.failed);
-                }
-            });
-        },
-        [enqueue, pushNotice, removeFailedCreate, replaceIfCurrent, updatePolicies],
-    );
-
-    const editPolicy = useCallback(
-        (base: PolicyRow, input: PolicyInput) => {
-            const provider = providersRef.current.find((item) => item.id === input.providerId);
-            const current = policiesRef.current.find((row) => row.id === base.id);
-
-            if (!provider || !current) return;
-
-            const optimistic = buildRow(base.id, input, provider, current);
-
-            updatePolicies((rows) => rows.map((row) => (row.id === base.id ? optimistic : row)));
-
-            const toastId = pushNotice({ kind: "success", message: tRef.current.updated });
-
-            enqueue([base.id], async () => {
-                if (deadIdsRef.current.has(base.id)) return;
-
-                try {
-                    const result = await updatePolicyAction({ ...input, policyId: base.id });
-
-                    if (result.success && result.data) {
-                        replaceIfCurrent(optimistic, result.data.policy);
-                    } else {
-                        rollbackRow(optimistic, current, toastId, serverMessage(result, tRef.current));
-                    }
-                } catch {
-                    rollbackRow(optimistic, current, toastId, tRef.current.failed);
-                }
-            });
-        },
-        [enqueue, pushNotice, replaceIfCurrent, rollbackRow, updatePolicies],
-    );
-
-    const toggleStatus = useCallback(
-        (id: string) => {
-            const current = policiesRef.current.find((row) => row.id === id);
-
-            if (!current) return;
-
-            const nextActive = !current.isActive;
-
-            if (nextActive && isExpired(current.expiryDate)) {
-                pushNotice({ kind: "error", message: tRef.current.expiredCannotActivate });
-                return;
-            }
-
-            const optimistic: PolicyRow = { ...current, isActive: nextActive };
-
-            updatePolicies((rows) => rows.map((row) => (row.id === id ? optimistic : row)));
-
-            const toastId = pushNotice({
-                kind: "success",
-                message: nextActive ? tRef.current.activated : tRef.current.deactivated,
-            });
-
-            enqueue([id], async () => {
-                if (deadIdsRef.current.has(id)) return;
-
-                try {
-                    const result = await setPolicyActiveStatusAction(id, nextActive);
-
-                    if (result.success && result.data) {
-                        replaceIfCurrent(optimistic, result.data.policy);
-                    } else {
-                        rollbackRow(optimistic, current, toastId, serverMessage(result, tRef.current));
-                    }
-                } catch {
-                    rollbackRow(optimistic, current, toastId, tRef.current.failed);
-                }
-            });
-        },
-        [enqueue, pushNotice, replaceIfCurrent, rollbackRow, updatePolicies],
-    );
-
-    const deletePolicy = useCallback(
-        (target: PolicyRow) => {
-            const index = policiesRef.current.findIndex((row) => row.id === target.id);
-
-            if (index < 0) return;
-
-            const snapshot = policiesRef.current[index]!;
-
-            updatePolicies((rows) => rows.filter((row) => row.id !== target.id));
-
-            const toastId = pushNotice({ kind: "success", message: tRef.current.deleted });
-
-            enqueue([target.id], async () => {
-                if (deadIdsRef.current.has(target.id)) return;
-
-                try {
-                    const result = await deletePolicyAction(target.id);
-
-                    if (!result.success) {
-                        restoreDeletedRow(snapshot, index, toastId, serverMessage(result, tRef.current));
-                    }
-                } catch {
-                    restoreDeletedRow(snapshot, index, toastId, tRef.current.failed);
-                }
-            });
-        },
-        [enqueue, pushNotice, restoreDeletedRow, updatePolicies],
-    );
-
-    /* ------------------------- filters & paging ---------------------- */
-
-    const deferredQuery = useDeferredValue(query);
-    // Reset must be instant, so an empty query bypasses the deferred value.
-    const effectiveQuery = query.trim() === "" ? "" : deferredQuery.trim().toLowerCase();
-
-    const hasActiveFilters = query.trim() !== "" || payerFilter !== "ALL" || statusFilter !== "ALL";
-
-    const filtered = useMemo(
-        () =>
-            policies.filter((policy) => {
-                if (payerFilter !== "ALL" && policy.providerId !== payerFilter) return false;
-                if (statusFilter === "ACTIVE" && !policy.isActive) return false;
-                if (statusFilter === "INACTIVE" && policy.isActive) return false;
-
-                if (effectiveQuery) {
-                    const haystack = `${policy.nameEn} ${policy.nameAr ?? ""} ${policy.policyNumber} ${policy.providerNameEn} ${policy.providerNameAr}`.toLowerCase();
-
-                    if (!haystack.includes(effectiveQuery)) return false;
-                }
-
-                return true;
-            }),
-        [policies, payerFilter, statusFilter, effectiveQuery],
-    );
-
-    const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
-    const currentPage = Math.min(page, totalPages);
-    const visible = useMemo(
-        () => filtered.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE),
-        [filtered, currentPage],
-    );
-
-    const showingFrom = filtered.length === 0 ? 0 : (currentPage - 1) * PAGE_SIZE + 1;
-    const showingTo = Math.min(currentPage * PAGE_SIZE, filtered.length);
-
-    const pageWindow = useMemo(() => {
-        const size = 5;
-        let end = Math.min(totalPages, Math.max(1, currentPage - 2) + size - 1);
-        const start = Math.max(1, end - size + 1);
-
-        end = Math.min(totalPages, start + size - 1);
-
-        return Array.from({ length: end - start + 1 }, (_, index) => start + index);
-    }, [currentPage, totalPages]);
-
-    const payerFilterOptions = useMemo<DropdownOption[]>(
-        () => [
-            { value: "ALL", label: t.allPayers },
-            ...providers.map((provider) => ({
-                value: provider.id,
-                label: isRtl ? provider.nameAr || provider.nameEn : provider.nameEn,
-            })),
-        ],
-        [providers, t.allPayers, isRtl],
-    );
-
-    const statusFilterOptions = useMemo<DropdownOption[]>(
-        () => [
-            { value: "ALL", label: t.allStatuses },
-            { value: "ACTIVE", label: t.active },
-            { value: "INACTIVE", label: t.inactive },
-        ],
-        [t.allStatuses, t.active, t.inactive],
-    );
-
-    // Policy numbers are unique per payer, so the key combines payer + number.
-    const existingNumbers = useMemo(
-        () => new Map(policies.map((policy) => [numberKey(policy.providerId, policy.policyNumber), policy.id])),
-        [policies],
-    );
-
-    function resetFilters() {
-        setQuery("");
-        setPayerFilter("ALL");
-        setStatusFilter("ALL");
-        setPage(1);
+    /** Optimistic toast now; swapped for an error (and the form again) on failure. */
+    function commit(
+        success: string,
+        mutation: Omit<Mutation<PolicyRow>, "onFail">,
+        options?: { reopen?: (failure: Failure) => ModalState; extraOnFail?: () => void },
+    ) {
+        const toast = notify("success", success);
+        mutate({
+            ...mutation,
+            onFail: (failure) => {
+                dismiss(toast);
+                options?.extraOnFail?.();
+                notify("error", explain(failure));
+                if (options?.reopen) setModal((current) => current ?? options.reopen!(failure));
+            },
+        });
     }
 
+    /**
+     * Higher network tiers are switched on optimistically, sharing the single server request of the lower tier.
+     * If that request fails, every one of them rolls back.
+     */
+    function linkHigherTiers(
+        higher: PolicyRow[],
+        request: () => Promise<PolicyActionResult<PolicyMutationData>>,
+    ): number {
+        if (higher.length === 0) return 0;
+        const hint = notify("success", t.hierarchy);
+
+        for (const tier of higher) {
+            mutate({
+                id: tier.id,
+                apply: (row) => row && { ...row, isActive: true },
+                run: async () => {
+                    const result = await request();
+                    if (!result.success || !result.data) return { error: result.error, code: result.code };
+                    const found = result.data.higherTiers.find((item) => item.id === tier.id);
+                    return found ? { row: found } : { code: "RECORD_NOT_FOUND" };
+                },
+                onFail: () => dismiss(hint),
+            });
+        }
+        return hint;
+    }
+
+    function save(mode: FormMode, source: PolicyRow | null, input: PolicyInput) {
+        const editing = mode === "edit" && source !== null;
+        const id = editing ? source.id : newId();
+        const reopenErrors = (failure: Failure): FormErrors | undefined =>
+            failure.code === "DUPLICATE_NETWORK_CODE" ? { networkName: t.errNetworkDuplicate } : undefined;
+        const build = (previous: PolicyRow | null): PolicyRow => ({
+            id,
+            providerId: previous?.providerId ?? input.providerId,
+            nameEn: input.nameEn,
+            nameAr: input.nameAr || null,
+            policyNumber: input.policyNumber || null,
+            networkName: input.networkName || null,
+            standardTier: previous?.standardTier ?? null,
+            rulesConfigured: true,
+            copayType: input.copayType,
+            copayValue: String(Number(input.copayValue)),
+            maxPatientShare: input.maxPatientShare ? String(Number(input.maxPatientShare)) : null,
+            isActive: input.isActive,
+            preApprovalConsultation: input.preApprovalConsultation,
+            preApprovalServices: input.preApprovalServices,
+            excludedClinicIds: input.excludedClinicIds,
+            patientCount: previous?.patientCount ?? 0,
+            createdAt: previous?.createdAt ?? new Date().toISOString(),
+        });
+
+        if (editing) {
+            const higher = input.isActive ? higherTierRows(rows, source).filter((item) => !item.isActive) : [];
+            const request = once(() => updatePolicyAction({ ...input, policyId: id }));
+            const hint = linkHigherTiers(higher, request);
+            commit(t.updated, {
+                id,
+                apply: (row) => row && build(row),
+                run: async () => toOutcome(await request()),
+            }, {
+                reopen: (failure) => ({ type: "form", mode: "edit", id, draft: input, errors: reopenErrors(failure), nonce: nonce() }),
+                extraOnFail: () => { if (hint) dismiss(hint); },
+            });
+            return;
+        }
+
+        const optimistic = build(null);
+        setQuery("");
+        setStatus("ALL");
+        if (showPayerFilter && payerFilter !== "ALL" && payerFilter !== input.providerId) setPayerChoice(input.providerId);
+        setNetwork("ALL");
+        setPage(1);
+        commit(t.created, {
+            id,
+            isCreate: true,
+            apply: () => optimistic,
+            run: async () => toOutcome(await createPolicyAction({ ...input, id })),
+        }, { reopen: (failure) => ({ type: "form", mode: "create", id: null, draft: input, errors: reopenErrors(failure), nonce: nonce() }) });
+    }
+
+    function toggle(row: PolicyRow) {
+        const next = !row.isActive;
+        if (next && !providers.find((p) => p.id === row.providerId)?.isOperational) {
+            return void notify("error", t.codes.PAYER_INACTIVE!);
+        }
+        // A class without co-pay rules can never become Covered directly: the coverage rules form opens first.
+        if (next && !row.rulesConfigured) {
+            setModal({ type: "form", mode: "edit", id: row.id, gated: true, nonce: nonce() });
+            return;
+        }
+
+        const higher = next ? higherTierRows(rows, row).filter((item) => !item.isActive) : [];
+        const request = once(() => setPolicyActiveStatusAction(row.id, next));
+        const hint = linkHigherTiers(higher, request);
+
+        commit(next ? t.activated : t.deactivated, {
+            id: row.id,
+            apply: (current) => current && { ...current, isActive: next },
+            run: async () => toOutcome(await request()),
+        }, { extraOnFail: () => { if (hint) dismiss(hint); } });
+    }
+
+    function remove(row: PolicyRow) {
+        if (row.standardTier !== null) return void notify("error", t.codes.STANDARD_CLASS!);
+        if (row.patientCount > 0) return void notify("error", t.codes.POLICY_IN_USE!);
+        commit(t.deleted, {
+            id: row.id,
+            apply: () => null,
+            run: async () => {
+                const result = await deletePolicyAction(row.id);
+                return result.success || result.code === "RECORD_NOT_FOUND" ? { row: null } : { error: result.error, code: result.code };
+            },
+        });
+    }
+
+    const payerOrder = useMemo(() => new Map(providers.map((p, index) => [p.id, index])), [providers]);
+    const scoped = useMemo(
+        () =>
+            rows
+                .filter((r) => payerFilter === "ALL" || r.providerId === payerFilter)
+                // Grouped by payer, then VIP > NW1 > NW2 > NW3, then custom classes in a deterministic order.
+                .sort(
+                    (a, b) =>
+                        (payerOrder.get(a.providerId) ?? Number.MAX_SAFE_INTEGER) - (payerOrder.get(b.providerId) ?? Number.MAX_SAFE_INTEGER) ||
+                        tierRank(a) - tierRank(b) ||
+                        a.nameEn.localeCompare(b.nameEn, "en") ||
+                        a.id.localeCompare(b.id),
+                ),
+        [rows, payerFilter, payerOrder],
+    );
+    const networks = Array.from(new Set(scoped.flatMap((r) => (r.networkName ? [r.networkName] : []))))
+        .sort((a, b) => networkRank(a) - networkRank(b) || a.localeCompare(b, "en"));
+    const networkFilter = networks.includes(network) ? network : "ALL";
+    const needle = useDeferredValue(query).trim().toLocaleLowerCase();
+    const filtered = useMemo(
+        () => scoped.filter((r) => {
+            if (status === "ACTIVE" && !r.isActive) return false;
+            if (status === "INACTIVE" && r.isActive) return false;
+            if (networkFilter !== "ALL" && r.networkName !== networkFilter) return false;
+            return !needle || `${r.nameEn} ${r.nameAr ?? ""} ${r.networkName ?? ""} ${r.policyNumber ?? ""}`.toLocaleLowerCase().includes(needle);
+        }),
+        [scoped, status, networkFilter, needle],
+    );
+    const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+    const currentPage = Math.min(page, totalPages);
+    const visible = filtered.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
+    const firstPage = Math.max(1, Math.min(currentPage - 2, totalPages - 4));
+    const pages = Array.from({ length: Math.min(5, totalPages) }, (_, i) => firstPage + i);
+    const hasFilters = query !== "" || status !== "ALL" || networkFilter !== "ALL" || (showPayerFilter && payerFilter !== "ALL");
+    const canAdd = providers.some((p) => p.isOperational && (payerFilter === "ALL" || p.id === payerFilter));
+    const target = modal?.id ? rows.find((r) => r.id === modal.id) ?? null : null;
     const PrevIcon = isRtl ? ChevronRight : ChevronLeft;
     const NextIcon = isRtl ? ChevronLeft : ChevronRight;
-
-    const pageButton =
-        "grid h-10 min-w-10 place-items-center rounded-lg border px-3 text-sm font-semibold transition-colors duration-150 focus:outline-none focus:ring-2 focus:ring-teal-500 disabled:cursor-not-allowed disabled:opacity-40";
+    const chip = "rounded-full border border-slate-200 px-4 py-1.5 text-sm font-medium dark:border-slate-700";
+    const heading = selected ? `${t.title} — ${nameOf(selected)}` : awaitingContext ? t.title : `${t.title} — ${t.allPayers}`;
 
     return (
-        <div
-            dir={isRtl ? "rtl" : "ltr"}
-            lang={locale}
-            className="min-h-screen bg-slate-50 text-slate-900 antialiased dark:bg-slate-950 dark:text-slate-100"
-        >
+        <div dir={isRtl ? "rtl" : "ltr"} lang={locale} className="min-h-screen bg-slate-50 text-slate-900 antialiased dark:bg-slate-950 dark:text-slate-100">
             <div className="flex min-h-screen">
-                <AdminSidebar
-                    locale={locale}
-                    activeHref="/admin/insurance/policies"
-                    open={sidebarOpen}
-                    onClose={() => setSidebarOpen(false)}
-                />
+                <AdminSidebar locale={locale} activeHref="/admin/insurance/policies" open={sidebarOpen} onClose={() => setSidebarOpen(false)} />
 
                 <main className="min-w-0 flex-1">
                     <AdminHeader locale={locale} onMenuOpen={() => setSidebarOpen(true)} />
 
-                    <div className="mx-auto max-w-[1800px] space-y-6 p-4 sm:p-6 xl:p-8">
-                        <header className="flex flex-col justify-between gap-4 sm:flex-row sm:items-start">
-                            <div>
-                                <div className="mb-3 flex items-center gap-2 text-sm text-slate-500 dark:text-slate-400">
-                                    <span>{t.breadcrumbRoot}</span>
-                                    <span>/</span>
-                                    <span className="font-medium text-teal-700 dark:text-teal-400">{t.breadcrumbCurrent}</span>
+                    <div className="mx-auto max-w-[1800px] space-y-5 p-4 sm:p-6 xl:p-8">
+                        <nav className="flex flex-wrap items-center gap-2 text-sm text-slate-500">
+                            <Link href={PAYERS_HREF} className="transition-colors duration-150 hover:text-teal-500">{t.companies}</Link>
+                            <NextIcon className="h-4 w-4" />
+                            {selected && (<><span>{nameOf(selected)}</span><NextIcon className="h-4 w-4" /></>)}
+                            <span className="font-semibold text-slate-900 dark:text-white">{t.manage}</span>
+                            {selected && (
+                                <Link href={POLICIES_HREF} className="ms-3 text-teal-600 transition-colors duration-150 hover:text-teal-500 dark:text-teal-300">{t.allPayers}</Link>
+                            )}
+                        </nav>
+
+                        <header className="flex flex-col justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900 lg:flex-row lg:items-start">
+                            <div className="min-w-0 space-y-4">
+                                <div className="flex flex-wrap items-center gap-4">
+                                    {selected && <PayerBadge seed={selected.nphiesPayerId ?? selected.id} name={selected.nameEn} />}
+                                    <h1 className="text-2xl font-extrabold tracking-tight sm:text-3xl">{heading}</h1>
+                                    {selected?.providerCode && (
+                                        <span className="rounded-full bg-slate-100 px-4 py-1.5 text-sm dark:bg-slate-800">{t.providerCode}: <b dir="ltr">{selected.providerCode}</b></span>
+                                    )}
+                                    {selected?.contractExpiryDate && (
+                                        <span className="rounded-full bg-slate-100 px-4 py-1.5 text-sm dark:bg-slate-800">{t.contractExpires}: <b>{formatDate(selected.contractExpiryDate, locale)}</b></span>
+                                    )}
                                 </div>
-
-                                <h1 className="text-3xl font-extrabold tracking-tight text-slate-900 dark:text-white sm:text-4xl">
-                                    {t.title}
-                                </h1>
-
-                                <p className="mt-3 text-base text-slate-600 dark:text-slate-300">{t.subtitle}</p>
+                                <div className="flex flex-wrap gap-3">
+                                    <span className={chip}>{t.classes(scoped.length)}</span>
+                                    <span className={chip}>{t.activeCount(scoped.filter((r) => r.isActive).length)}</span>
+                                    <span className={`${chip} text-amber-600 dark:text-amber-400`}>{t.exceptions(scoped.filter((r) => r.excludedClinicIds.length > 0).length)}</span>
+                                </div>
+                                {selected && !selected.isOperational && (
+                                    <p className="flex items-center gap-2 text-sm font-medium text-amber-600 dark:text-amber-400"><Info className="h-4 w-4 shrink-0" />{t.payerInactiveNote}</p>
+                                )}
                             </div>
-
-                            <button
-                                type="button"
-                                onClick={() => setModal({ mode: "create" })}
-                                disabled={loading || providers.length === 0}
-                                className={`${tealButton} h-12 shrink-0 px-6 text-base`}
-                            >
-                                <Plus className="h-5 w-5" />
-                                {t.add}
+                            <button type="button" disabled={loading || !canAdd} onClick={() => setModal({ type: "form", mode: "create", id: null, nonce: nonce() })} className={`${primaryButton} h-12 shrink-0`}>
+                                <Plus className="h-5 w-5" />{t.add}
                             </button>
                         </header>
 
-                        <section className="grid grid-cols-1 items-center gap-3 md:grid-cols-[minmax(220px,1.7fr)_minmax(180px,1fr)_minmax(180px,.95fr)_auto]">
+                        <section className={`grid gap-3 md:grid-cols-2 ${showPayerFilter ? "xl:grid-cols-[1.6fr_1.2fr_.9fr_.9fr_auto]" : "xl:grid-cols-[1.8fr_.9fr_.9fr_auto]"}`}>
                             <label className="relative block">
-                                <Search className="pointer-events-none absolute start-4 top-1/2 h-5 w-5 -translate-y-1/2 text-slate-600 dark:text-slate-300" />
-                                <input
-                                    value={query}
-                                    onChange={(event) => {
-                                        setQuery(event.target.value);
-                                        setPage(1);
-                                    }}
-                                    placeholder={t.search}
-                                    aria-label={t.search}
-                                    maxLength={120}
-                                    className={`${baseInput} h-[54px] bg-white ps-12 dark:bg-slate-900/60`}
-                                />
+                                <Search className="pointer-events-none absolute start-4 top-1/2 h-5 w-5 -translate-y-1/2 text-slate-400" />
+                                <input value={query} maxLength={120} aria-label={t.search} placeholder={t.search} onChange={(e) => { setQuery(e.target.value); setPage(1); }} className={`${inputClass} ps-12`} />
                             </label>
-
-                            <Dropdown
-                                value={payerFilter}
-                                onChange={(value) => {
-                                    setPayerFilter(value);
-                                    setPage(1);
-                                }}
-                                options={payerFilterOptions}
-                                placeholder={t.allPayers}
-                                ariaLabel={t.allPayers}
-                                icon={Building2}
-                                isRtl={isRtl}
-                                className="h-[54px] bg-white dark:bg-slate-900/60"
-                            />
-
-                            <Dropdown
-                                value={statusFilter}
-                                onChange={(value) => {
-                                    setStatusFilter(value as StatusFilter);
-                                    setPage(1);
-                                }}
-                                options={statusFilterOptions}
-                                placeholder={t.allStatuses}
-                                ariaLabel={t.allStatuses}
-                                icon={ShieldCheck}
-                                isRtl={isRtl}
-                                className="h-[54px] bg-white dark:bg-slate-900/60"
-                            />
-
-                            {/* Always rendered at its full size/style; only enabled once a filter is applied. */}
-                            <button
-                                type="button"
-                                onClick={resetFilters}
-                                disabled={!hasActiveFilters}
-                                className={`${outlineButton} h-[54px] w-full shrink-0 whitespace-nowrap bg-white px-6 dark:bg-slate-900/60 md:w-auto ${hasActiveFilters
-                                    ? "border-teal-600/50 text-teal-600 dark:text-teal-300"
-                                    : "disabled:hover:border-slate-200 disabled:hover:text-slate-900 dark:disabled:hover:border-slate-700 dark:disabled:hover:text-slate-100"
-                                    }`}
-                            >
-                                <RotateCcw className="h-4 w-4 shrink-0" />
-                                {t.resetFilters}
+                            {showPayerFilter && (
+                                <Dropdown label={t.allPayers} value={payerFilter} onChange={(v) => { setPayerChoice(v); setNetwork("ALL"); setPage(1); }}
+                                    options={[{ value: "ALL", label: t.allPayers }, ...providers.map((p) => ({ value: p.id, label: nameOf(p), badge: { seed: p.nphiesPayerId ?? p.id, name: p.nameEn } }))]} />
+                            )}
+                            <Dropdown label={t.allStatuses} value={status} onChange={(v) => { setStatus(v as StatusFilter); setPage(1); }}
+                                options={[{ value: "ALL", label: t.allStatuses }, { value: "ACTIVE", label: t.accepted }, { value: "INACTIVE", label: t.notCovered }]} />
+                            <Dropdown label={t.allNetworks} value={networkFilter} onChange={(v) => { setNetwork(v); setPage(1); }}
+                                options={[{ value: "ALL", label: t.allNetworks }, ...networks.map((n) => ({ value: n, label: n }))]} />
+                            <button type="button" disabled={!hasFilters} onClick={() => { setQuery(""); setStatus("ALL"); setNetwork("ALL"); if (showPayerFilter) setPayerChoice("ALL"); setPage(1); }} className={`${outlineButton} h-12`}>
+                                <RotateCcw className="h-4 w-4" />{t.reset}
                             </button>
                         </section>
 
-                        <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl shadow-black/20 dark:border-slate-800 dark:bg-slate-900/60">
+                        <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/70">
                             {loadError ? (
-                                <div className="flex min-h-64 flex-col items-center justify-center gap-4 p-8 text-center">
+                                <div className="flex min-h-64 flex-col items-center justify-center gap-4">
                                     <CircleAlert className="h-8 w-8 text-teal-500" />
-                                    <p className="text-sm">{loadError}</p>
-                                    <button type="button" onClick={() => void loadPolicies()} className={tealButton}>
-                                        {t.retry}
-                                    </button>
+                                    <p className="text-sm">{t.loadFailed}</p>
+                                    <button type="button" onClick={() => void load()} className={primaryButton}>{t.retry}</button>
                                 </div>
                             ) : (
                                 <>
                                     <div className="overflow-x-auto">
-                                        <table className="w-full min-w-[980px] table-fixed border-collapse text-start">
-                                            <caption className="sr-only">{loading ? t.loading : t.title}</caption>
-                                            <colgroup>
-                                                <col className="w-[28%]" />
-                                                <col className="w-[22%]" />
-                                                <col className="w-[20%]" />
-                                                <col className="w-[13%]" />
-                                                <col className="w-[11%]" />
-                                                <col className="w-[6%]" />
-                                            </colgroup>
+                                        <table className="w-full min-w-[1050px] border-collapse">
+                                            <caption className="sr-only">{t.title}</caption>
                                             <thead>
-                                                <tr className="border-b border-slate-200 bg-white text-sm font-bold text-slate-900 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100">
-                                                    <th className="px-6 py-5 text-start align-middle">{t.colPlan}</th>
-                                                    <th className="px-4 py-5 text-start align-middle">{t.colNumber}</th>
-                                                    <th className="px-4 py-5 text-start align-middle">{t.colCopay}</th>
-                                                    <th className="px-4 py-5 text-start align-middle">{t.colExpiry}</th>
-                                                    <th className="px-4 py-5 text-start align-middle">{t.colStatus}</th>
-                                                    <th className="px-4 py-5 text-center align-middle">{t.colActions}</th>
+                                                <tr className="border-b border-slate-200 text-sm font-bold dark:border-slate-800">
+                                                    {[t.colName, t.colEligibility, t.colCopay, t.colPre, t.colExceptions, t.colEdit].map((label) => (
+                                                        <th key={label} className="px-5 py-5 text-start">{label}</th>
+                                                    ))}
                                                 </tr>
                                             </thead>
-
-                                            <tbody
-                                                aria-busy={loading}
-                                                className="divide-y divide-slate-200 dark:divide-slate-800"
-                                            >
+                                            <tbody aria-busy={loading} className="divide-y divide-slate-200 dark:divide-slate-800">
                                                 {loading ? (
-                                                    <SkeletonRows />
+                                                    Array.from({ length: PAGE_SIZE }, (_, i) => (
+                                                        <tr key={i} className="animate-pulse">
+                                                            {Array.from({ length: 6 }, (_, j) => (
+                                                                <td key={j} className="px-5 py-6"><div className="h-6 w-4/5 rounded bg-slate-200 dark:bg-slate-800" /></td>
+                                                            ))}
+                                                        </tr>
+                                                    ))
                                                 ) : visible.length === 0 ? (
-                                                    <tr>
-                                                        <td
-                                                            colSpan={6}
-                                                            className="h-56 text-center align-middle text-sm text-slate-500 dark:text-slate-400"
-                                                        >
-                                                            {policies.length === 0 ? t.emptyAll : t.empty}
-                                                        </td>
-                                                    </tr>
+                                                    <tr><td colSpan={6} className="h-56 text-center text-sm text-slate-500">{scoped.length ? t.empty : t.emptyAll}</td></tr>
                                                 ) : (
-                                                    visible.map((policy) => {
-                                                        const expired = isExpired(policy.expiryDate);
-
+                                                    visible.map((row) => {
+                                                        const payer = providers.find((p) => p.id === row.providerId);
+                                                        const out = clinics.filter((c) => row.excludedClinicIds.includes(c.id));
+                                                        const amber = row.preApprovalConsultation;
                                                         return (
-                                                            <tr
-                                                                key={policy.id}
-                                                                className="transition-colors duration-150 hover:bg-slate-50 dark:hover:bg-slate-800/40"
-                                                            >
-                                                                <td className="px-6 py-5 align-middle">
-                                                                    <div className="flex min-w-0 items-center gap-4">
-                                                                        <PayerAvatar
-                                                                            name={policy.providerNameEn}
-                                                                            logoUrl={policy.providerLogoUrl}
-                                                                        />
-                                                                        <div className="min-w-0">
-                                                                            <p className="truncate text-base font-bold text-slate-900 dark:text-white">
-                                                                                {policy.nameEn}
-                                                                            </p>
-                                                                            <p className="truncate text-sm text-slate-600 dark:text-slate-300">
-                                                                                {isRtl
-                                                                                    ? policy.providerNameAr || policy.providerNameEn
-                                                                                    : policy.providerNameEn}
-                                                                            </p>
-                                                                        </div>
+                                                            <tr key={row.id} className={`transition-colors duration-150 hover:bg-teal-600/5 ${modal?.id === row.id ? "bg-teal-600/10" : ""}`}>
+                                                                <td className="px-5 py-5">
+                                                                    <p className="flex flex-wrap items-center gap-2 text-base font-bold">
+                                                                        <span>
+                                                                            {nameOf(row)}
+                                                                            {row.networkName && <span className="font-semibold text-slate-500 dark:text-slate-400"> — <bdi>{row.networkName}</bdi></span>}
+                                                                        </span>
+                                                                        {row.standardTier && <span className="rounded-md bg-teal-600/10 px-2 py-0.5 text-[11px] font-semibold text-teal-700 dark:text-teal-300">{t.standard}</span>}
+                                                                    </p>
+                                                                    {row.policyNumber && <p dir="ltr" className="text-sm text-slate-500 rtl:text-end">{row.policyNumber}</p>}
+                                                                    {showPayerFilter && payerFilter === "ALL" && payer && (
+                                                                        <p className="mt-1 flex items-center gap-2 text-xs text-slate-500"><PayerBadge small seed={payer.nphiesPayerId ?? payer.id} name={payer.nameEn} />{nameOf(payer)}</p>
+                                                                    )}
+                                                                </td>
+                                                                <td className="px-5 py-5">
+                                                                    <div className="flex flex-col items-start gap-1.5">
+                                                                        <Toggle checked={row.isActive} onChange={() => toggle(row)} label={`${t.colEligibility}: ${nameOf(row)}`} />
+                                                                        <span className="text-xs text-slate-500 dark:text-slate-400">{row.isActive ? t.accepted : t.notCovered}</span>
                                                                     </div>
                                                                 </td>
-
-                                                                <td className="px-4 py-5 align-middle">
-                                                                    <span
-                                                                        dir="ltr"
-                                                                        className="inline-block max-w-full truncate rounded-lg border border-teal-600/20 bg-teal-600/10 px-3.5 py-2.5 align-middle text-sm font-semibold text-teal-600 dark:text-teal-300"
-                                                                    >
-                                                                        {policy.policyNumber}
-                                                                    </span>
+                                                                <td className="px-5 py-5 text-sm font-medium">
+                                                                    {row.rulesConfigured ? copayLabel(row, t) : <span className={`${badge} bg-amber-500/10 text-amber-600 dark:text-amber-400`}>{t.notConfigured}</span>}
                                                                 </td>
-
-                                                                <td className="px-4 py-5 align-middle">
-                                                                    <span
-                                                                        dir="ltr"
-                                                                        className="inline-block max-w-full truncate rounded-lg border border-slate-300 px-3.5 py-2.5 align-middle text-sm font-semibold text-slate-900 dark:border-teal-600/40 dark:text-slate-100"
-                                                                    >
-                                                                        {copayLabel(policy, t)}
-                                                                    </span>
+                                                                <td className="px-5 py-5">
+                                                                    {row.rulesConfigured ? (
+                                                                        <span className={`${badge} ${amber ? "bg-amber-500/10 text-amber-600 dark:text-amber-400" : row.preApprovalServices ? "bg-teal-500/10 text-teal-700 dark:text-teal-300" : "bg-slate-500/10 text-slate-500"}`}>
+                                                                            {amber ? (row.preApprovalServices ? t.preBoth : t.preConsult) : row.preApprovalServices ? t.preServices : t.preNone}
+                                                                        </span>
+                                                                    ) : (
+                                                                        <span className={`${badge} bg-slate-500/10 text-slate-500`}>{t.notConfigured}</span>
+                                                                    )}
                                                                 </td>
-
-                                                                <td
-                                                                    className={`px-4 py-5 align-middle text-sm font-medium ${expired
-                                                                        ? "text-rose-400"
-                                                                        : "text-slate-700 dark:text-slate-200"
-                                                                        }`}
-                                                                >
-                                                                    <span dir="ltr">
-                                                                        {formatDate(policy.expiryDate, locale, t.noExpiry)}
-                                                                    </span>
+                                                                <td className="px-5 py-5">
+                                                                    {row.excludedClinicIds.length ? (
+                                                                        <span title={out.map(nameOf).join(", ")} className={`${badge} bg-rose-500/10 text-rose-500`}>
+                                                                            {t.excluded}: {out[0] ? nameOf(out[0]) : row.excludedClinicIds.length}
+                                                                            {out.length > 1 ? ` +${out.length - 1}` : ""}
+                                                                        </span>
+                                                                    ) : (
+                                                                        <span className={`${badge} bg-emerald-500/10 text-emerald-600 dark:text-emerald-400`}>{t.allIncluded}</span>
+                                                                    )}
                                                                 </td>
-
-                                                                <td className="px-4 py-5 align-middle">
-                                                                    <StatusBadge
-                                                                        active={policy.isActive}
-                                                                        t={t}
-                                                                        onToggle={() => toggleStatus(policy.id)}
-                                                                    />
-                                                                </td>
-
-                                                                <td className="px-4 py-5 text-center align-middle">
-                                                                    <RowActions
-                                                                        policy={policy}
-                                                                        t={t}
-                                                                        isRtl={isRtl}
-                                                                        onEdit={() => setModal({ mode: "edit", policy })}
-                                                                        onDuplicate={() => setModal({ mode: "duplicate", policy })}
-                                                                        onToggleStatus={() => toggleStatus(policy.id)}
-                                                                        onDelete={() => setDeleteTarget(policy)}
-                                                                    />
+                                                                <td className="px-5 py-5">
+                                                                    <div className="flex items-center gap-1">
+                                                                        <button type="button" onClick={() => setModal({ type: "form", mode: "edit", id: row.id, nonce: nonce() })} className="flex items-center gap-1.5 rounded-lg px-2 py-2 text-sm font-semibold text-teal-600 transition-colors duration-150 hover:bg-teal-600/10 dark:text-teal-300">
+                                                                            <Pencil className="h-4 w-4" />{t.edit}
+                                                                        </button>
+                                                                        <button type="button" aria-label={t.duplicate} title={t.duplicate} onClick={() => setModal({ type: "form", mode: "duplicate", id: row.id, nonce: nonce() })} className="rounded-lg p-2 text-slate-500 transition-colors duration-150 hover:bg-teal-600/10 hover:text-teal-500">
+                                                                            <Copy className="h-4 w-4" />
+                                                                        </button>
+                                                                        {row.standardTier === null && (
+                                                                            <button type="button" aria-label={t.delete} title={t.delete} onClick={() => setModal({ type: "delete", id: row.id, nonce: nonce() })} className="rounded-lg p-2 text-slate-500 transition-colors duration-150 hover:bg-rose-500/10 hover:text-rose-500">
+                                                                                <Trash2 className="h-4 w-4" />
+                                                                            </button>
+                                                                        )}
+                                                                    </div>
                                                                 </td>
                                                             </tr>
                                                         );
@@ -2271,54 +1321,20 @@ export default function PoliciesTiersPage({ initialLocale,
                                         </table>
                                     </div>
 
-                                    <div className="flex flex-col items-start justify-between gap-4 border-t border-slate-200 px-6 py-5 dark:border-slate-800 sm:flex-row sm:items-center">
-                                        <p className="text-sm text-slate-600 dark:text-slate-300">
-                                            {loading ? (
-                                                <span className="inline-block h-4 w-44 animate-pulse rounded bg-slate-200 dark:bg-slate-800" />
-                                            ) : (
-                                                t.showing(showingFrom, showingTo, filtered.length)
-                                            )}
-                                        </p>
-
-                                        <nav aria-label={t.page} className="flex items-center gap-2">
-                                            <button
-                                                type="button"
-                                                aria-label={t.previous}
-                                                disabled={loading || currentPage <= 1}
-                                                onClick={() => setPage(Math.max(1, currentPage - 1))}
-                                                className={`${pageButton} border-slate-200 text-slate-700 hover:border-teal-500 hover:text-teal-500 dark:border-slate-700 dark:text-slate-200`}
-                                            >
-                                                <PrevIcon className="h-4 w-4" />
-                                            </button>
-
-                                            {pageWindow.map((number) => (
-                                                <button
-                                                    key={number}
-                                                    type="button"
-                                                    aria-label={`${t.page} ${number}`}
-                                                    aria-current={number === currentPage ? "page" : undefined}
-                                                    disabled={loading}
-                                                    onClick={() => setPage(number)}
-                                                    className={`${pageButton} ${number === currentPage
-                                                        ? "border-teal-600 bg-teal-600 text-white hover:bg-teal-500"
-                                                        : "border-slate-200 text-slate-700 hover:border-teal-500 hover:text-teal-500 dark:border-slate-700 dark:text-slate-200"
-                                                        }`}
-                                                >
-                                                    {number}
-                                                </button>
-                                            ))}
-
-                                            <button
-                                                type="button"
-                                                aria-label={t.next}
-                                                disabled={loading || currentPage >= totalPages}
-                                                onClick={() => setPage(Math.min(totalPages, currentPage + 1))}
-                                                className={`${pageButton} border-slate-200 text-slate-700 hover:border-teal-500 hover:text-teal-500 dark:border-slate-700 dark:text-slate-200`}
-                                            >
-                                                <NextIcon className="h-4 w-4" />
-                                            </button>
-                                        </nav>
-                                    </div>
+                                    {!loading && (
+                                        <div className="flex flex-col items-center justify-between gap-3 border-t border-slate-200 px-6 py-4 dark:border-slate-800 sm:flex-row">
+                                            <p className="text-sm text-slate-500">
+                                                {t.showing(filtered.length ? (currentPage - 1) * PAGE_SIZE + 1 : 0, Math.min(currentPage * PAGE_SIZE, filtered.length), filtered.length)}
+                                            </p>
+                                            <nav className="flex gap-2">
+                                                <button type="button" aria-label={t.previous} disabled={currentPage <= 1} onClick={() => setPage(currentPage - 1)} className={`${outlineButton} !h-10 w-10 !px-0`}><PrevIcon className="h-4 w-4" /></button>
+                                                {pages.map((n) => (
+                                                    <button key={n} type="button" aria-current={n === currentPage ? "page" : undefined} onClick={() => setPage(n)} className={`${n === currentPage ? primaryButton : outlineButton} !h-10 w-10 !px-0`}>{n}</button>
+                                                ))}
+                                                <button type="button" aria-label={t.next} disabled={currentPage >= totalPages} onClick={() => setPage(currentPage + 1)} className={`${outlineButton} !h-10 w-10 !px-0`}><NextIcon className="h-4 w-4" /></button>
+                                            </nav>
+                                        </div>
+                                    )}
                                 </>
                             )}
                         </section>
@@ -2326,66 +1342,45 @@ export default function PoliciesTiersPage({ initialLocale,
                 </main>
             </div>
 
-            {modal && (
-                <PolicyModal
-                    key={modal.mode === "create" ? "create" : `${modal.mode}-${modal.policy.id}`}
-                    mode={modal.mode}
-                    policy={modal.mode === "create" ? null : modal.policy}
-                    providers={providers}
-                    existingNumbers={existingNumbers}
-                    t={t}
-                    isRtl={isRtl}
-                    onClosed={() => setModal(null)}
-                    onSubmit={(input) => {
-                        if (modal.mode === "edit") editPolicy(modal.policy, input);
-                        else createPolicy(input);
-                    }}
-                />
+            {modal?.type === "form" && (modal.mode === "create" || target) && (
+                <ClassModal key={modal.nonce} mode={modal.mode} source={target} draft={modal.draft} serverErrors={modal.errors} gated={modal.gated === true}
+                    defaultProviderId={payerFilter === "ALL" ? "" : payerFilter}
+                    lockPayer={selected !== null}
+                    providers={providers} clinics={clinics} rows={rows} t={t} isRtl={isRtl}
+                    onClosed={() => setModal(null)} onSubmit={(input) => save(modal.mode, target, input)} />
             )}
 
-            {deleteTarget && (
-                <DeleteDialog
-                    key={deleteTarget.id}
-                    policy={deleteTarget}
-                    t={t}
-                    isRtl={isRtl}
-                    onClosed={() => setDeleteTarget(null)}
-                    onConfirm={() => deletePolicy(deleteTarget)}
-                />
+            {modal?.type === "delete" && target && (
+                <Modal key={modal.nonce} title={t.deleteTitle} isRtl={isRtl} closeLabel={t.close} onClosed={() => setModal(null)} width="max-w-md">
+                    {(close) => (
+                        <div className="px-6 pb-6 sm:px-8">
+                            <p className="text-sm text-slate-600 dark:text-slate-300">{t.deleteBody(nameOf(target))}</p>
+                            <div className="mt-6 flex justify-end gap-3">
+                                <button type="button" onClick={close} className={outlineButton}>{t.cancel}</button>
+                                <button type="button" onClick={() => { remove(target); close(); }} className={`${primaryButton} !bg-rose-600 hover:!bg-rose-500`}><Trash2 className="h-4 w-4" />{t.delete}</button>
+                            </div>
+                        </div>
+                    )}
+                </Modal>
             )}
 
-            <div
-                role="status"
-                aria-live="polite"
-                className="pointer-events-none fixed bottom-6 end-6 z-[200] flex flex-col items-end gap-3"
-            >
+            <div role="status" aria-live="polite" className="pointer-events-none fixed bottom-6 end-6 z-[200] flex flex-col items-end gap-3">
                 {toasts.map((toast) => (
-                    <div
-                        key={toast.id}
-                        className={`pointer-events-auto flex max-w-md items-start gap-3 rounded-xl border bg-white p-4 text-sm shadow-2xl shadow-black/50 dark:bg-slate-900 ${toast.kind === "success" ? "border-teal-600/40" : "border-rose-500/40"
-                            }`}
-                    >
-                        {toast.kind === "success" ? (
-                            <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-teal-500" />
-                        ) : (
-                            <CircleAlert className="mt-0.5 h-5 w-5 shrink-0 text-rose-400" />
-                        )}
-
-                        <p className="min-w-0 flex-1 break-words text-slate-900 dark:text-slate-100">
-                            {toast.message}
-                        </p>
-
-                        <button
-                            type="button"
-                            onClick={() => dismissNotice(toast.id)}
-                            aria-label={t.close}
-                            className="rounded-md p-1 text-slate-500 transition-colors duration-150 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
-                        >
-                            <X className="h-4 w-4" />
-                        </button>
+                    <div key={toast.id} className={`pointer-events-auto flex max-w-md items-start gap-3 rounded-xl border bg-white p-4 text-sm shadow-2xl dark:bg-slate-900 ${toast.kind === "success" ? "border-teal-600/40" : "border-rose-500/40"}`}>
+                        {toast.kind === "success" ? <CheckCircle2 className="h-5 w-5 shrink-0 text-teal-500" /> : <CircleAlert className="h-5 w-5 shrink-0 text-rose-500" />}
+                        <p className="min-w-0 flex-1 break-words">{toast.message}</p>
+                        <button type="button" onClick={() => dismiss(toast.id)} aria-label={t.close}><X className="h-4 w-4 text-slate-500" /></button>
                     </div>
                 ))}
             </div>
         </div>
+    );
+}
+
+export default function PoliciesTiersPage(props: { initialLocale: Locale }) {
+    return (
+        <Suspense fallback={null}>
+            <PoliciesView {...props} />
+        </Suspense>
     );
 }

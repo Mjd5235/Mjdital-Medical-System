@@ -1,29 +1,17 @@
+// app/admin/insurance/payers/actions.ts
+// schema.prisma: no changes are required. The existing schema already has standardTier, rulesConfigured and a nullable policyNumber.
 "use server";
 
-import { Prisma } from "@prisma/client";
-import { revalidatePath } from "next/cache";
+import { AuditActionType, PolicyCopayType, Prisma } from "@prisma/client";
+import { headers } from "next/headers";
 import { prisma } from "@/lib/db/prisma";
 import { requirePortalSession } from "@/lib/auth/guard";
 
+/* ------------------------------------------------------------------ */
+/* types                                                               */
+/* ------------------------------------------------------------------ */
 
-const MANAGEMENT_PATH = "/admin/insurance/payers";
-const DEFAULT_PAGE_SIZE = 4;
-const MAX_PAGE_SIZE = 100;
-
-/** ZATCA VAT numbers: 15 digits, starting and ending with 3. */
-const TAX_NUMBER_PATTERN = /^3\d{13}3$/;
-const NPHIES_ID_PATTERN = /^[A-Z0-9][A-Z0-9._-]{1,39}$/;
-const COMPANY_NAME_PATTERN =
-    /^[\p{L}\p{M}\p{N}][\p{L}\p{M}\p{N}\s.,&'’()\-/]*$/u;
-const UUID_PATTERN =
-    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-
-export type PayerField =
-    | "nameAr"
-    | "nameEn"
-    | "nphiesPayerId"
-    | "taxNumber";
-
+export type PayerField = "nameAr" | "nameEn" | "nphiesPayerId" | "taxNumber";
 export type PayerFieldErrors = Partial<Record<PayerField, string>>;
 
 export interface PayerActionResult<T> {
@@ -40,27 +28,18 @@ export interface PayerRow {
     nameEn: string;
     nphiesPayerId: string | null;
     taxNumber: string | null;
-    logoUrl: string | null;
     isActive: boolean;
+    providerCode: string | null;
+    contractExpiryDate: string | null;
+    autoSuspendOnExpiry: boolean;
+    contractFileName: string | null;
+    classCount: number;
+    /** Always 0 while the payer is inactive or suspended, so the card can never contradict the contract state. */
+    activeClassCount: number;
     patientCount: number;
+    /** Pre-seeded official NPHIES payer: master data is read-only. */
+    isOfficial: boolean;
     createdAt: string;
-}
-
-export type PayerStatusFilter = "ALL" | "ACTIVE" | "INACTIVE";
-
-export interface GetPayersInput {
-    search?: string;
-    status?: PayerStatusFilter;
-    page?: number;
-    pageSize?: number;
-}
-
-export interface GetPayersData {
-    payers: PayerRow[];
-    total: number;
-    page: number;
-    pageSize: number;
-    totalPages: number;
 }
 
 export interface PayerFormInput {
@@ -68,195 +47,317 @@ export interface PayerFormInput {
     nameEn: string;
     nphiesPayerId: string;
     taxNumber: string;
-    isActive?: boolean;
 }
 
-export interface UpdatePayerInput extends PayerFormInput {
+export interface ContractInput {
     payerId: string;
+    providerCode: string;
+    contractExpiryDate: string;
+    autoSuspendOnExpiry: boolean;
 }
+
+export interface GetPayersData {
+    payers: PayerRow[];
+    missingDirectoryCount: number;
+}
+
+/* ------------------------------------------------------------------ */
+/* NPHIES directory (transcribed from the supplied list)               */
+/* The "*" markers in the source sheet are omitted from the names.     */
+/* ------------------------------------------------------------------ */
+
+const NPHIES_DIRECTORY: ReadonlyArray<readonly [string, string, string]> = [
+    ["7001571327", "Bupa Arabia for Cooperative Insurance", "شركة بوبا العربية للتأمين التعاوني"],
+    ["7000911508", "The Cooperative Company for Cooperative Insurance", "الشركة التعاونية للتأمين التعاوني"],
+    ["7001593321", "Al-Rajhi Company for Cooperative Insurance", "شركة الراجحي للتأمين التعاوني"],
+    ["7001548317", "The Mediterranean and Gulf Cooperative Insurance and Reinsurance Company (Medgulf)", "شركة المتوسط والخليج للتأمين وإعادة التأمين التعاوني (ميدغلف)"],
+    ["7001539720", "Saudi Arabian Cooperative Insurance Company (SAICO)", "الشركة العربية السعوديه للتامين التعاوني (سايكو)"],
+    ["7001532279", "Gulf Union Cooperative Insurance Company", "شركة إتحاد الخليج للتأمين التعاوني"],
+    ["7001607683", "AXA Cooperative Insurance Company", "شركة اكسا للتأمين التعاوني"],
+    ["7001519912", "Malath Cooperative Insurance and Reinsurance Company", "شركة ملاذ للتأمين وإعادة التأمين التعاوني"],
+    ["7001527667", "Arabia Insurance Cooperative Company", "شركة التأمين العربية التعاونية"],
+    ["7001523724", "Salama Cooperative Insurance Company", "شركة سلامة للتأمين التعاوني"],
+    ["7001703672", "Saudi Enaya Cooperative Insurance Company", "شركة عنايه السعوديه للتامين التعاوني"],
+    ["7001625891", "Solidarity Saudi Takaful Company", "شركة سوليدرتي السعودية للتكافل"],
+    ["7001626717", "Amana Cooperative Insurance Company", "شركة أمانة للتأمين التعاوني"],
+    ["7001534275", "The National Company for Cooperative Insurance", "الشركة الاهلية للتأمين التعاوني"],
+    ["7001537161", "Allianz Saudi Fransi Cooperative Insurance Company", "شركة اليانز السعودي الفرنسي للتأمين التعاوني"],
+    ["7001526578", "Saudi United Cooperative Insurance Company (Walaa)", "الشركة السعودية المتحدة للتأمين التعاوني (ولاء)"],
+    ["7001535694", "Allied Cooperative Insurance Group (ACIG)", "شركة المجموعة المتحدة للتأمين التعاوني (اسيج)"],
+    ["7001609481", "Global Company for Cooperative Insurance", "الشركة العالمية للتأمين التعاوني"],
+    ["7001641419", "Gulf General Company for Cooperative Insurance", "الشركة الخليجية العامة للتامين التعاوني"],
+    ["7001544472", "Al Sagr Cooperative Insurance Company", "شركة الصقر للتأمين التعاوني"],
+    ["7001549059", "Trade Union Cooperative Insurance Company", "شركة الاتحاد التجاري للتأمين التعاوني"],
+    ["7001617724", "Buruj Cooperative Insurance Company", "شركة بروج للتأمين التعاوني"],
+    ["7001527816", "Arabian Shield Cooperative Insurance Company", "شركة الدرع العربي للتأمين التعاوني"],
+    ["7001559389", "United Cooperative Insurance Company", "الشركة المتحدة للتأمين التعاوني"],
+    ["7001727200", "Tokyo Marine Development Corporation", "شركة الأنماء طوكيو مارين"],
+];
+const DIRECTORY_IDS = new Set(NPHIES_DIRECTORY.map(([id]) => id));
+
+/* ------------------------------------------------------------------ */
+/* standardized Saudi network classes (seeded on activation)           */
+/* ------------------------------------------------------------------ */
+
+const STANDARD_CLASSES = [
+    { standardTier: "VIP", networkName: "VIP", nameEn: "VIP", nameAr: "VIP" },
+    { standardTier: "NW1", networkName: "NW1", nameEn: "Class A / Gold", nameAr: "الفئة أ / الذهبية" },
+    { standardTier: "NW2", networkName: "NW2", nameEn: "Class B / Silver", nameAr: "الفئة ب / الفضية" },
+    { standardTier: "NW3", networkName: "NW3", nameEn: "Class C / Bronze", nameAr: "الفئة ج / البرونزية" },
+] as const;
+
+/* ------------------------------------------------------------------ */
+/* constants & helpers                                                 */
+/* ------------------------------------------------------------------ */
+
+/** Legacy private bucket: only used to clean up contract files that were uploaded before uploads were removed. */
+const BUCKET = "insurance-contracts";
+const TAX_PATTERN = /^3\d{13}3$/;
+const NPHIES_PATTERN = /^[A-Z0-9][A-Z0-9._-]{1,39}$/;
+const PROVIDER_CODE_PATTERN = /^[A-Z0-9][A-Z0-9._/-]{1,39}$/;
+const NAME_PATTERN = /^[\p{L}\p{M}\p{N}][\p{L}\p{M}\p{N}\s.,&'’()\-/]*$/u;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const OFFICIAL_LOCKED_MESSAGE = "Official NPHIES master data cannot be modified.";
+const OFFICIAL_ID_MESSAGE = "This NPHIES Payer ID belongs to an official payer. Import the NPHIES directory instead.";
 
 const payerSelect = {
     id: true,
-    // MODIFIED: removed `clinicId: true` (InsuranceProvider no longer has clinicId)
     nameAr: true,
     nameEn: true,
     nphiesPayerId: true,
     taxNumber: true,
-    logoUrl: true,
     isActive: true,
+    providerCode: true,
+    contractExpiryDate: true,
+    autoSuspendOnExpiry: true,
+    contractFilePath: true,
+    contractFileName: true,
     createdAt: true,
-    _count: {
-        select: {
-            patients: true,
-        },
-    },
+    policies: { select: { isActive: true } },
+    _count: { select: { patients: true } },
 } satisfies Prisma.InsuranceProviderSelect;
 
-type PayerRecord = Prisma.InsuranceProviderGetPayload<{
-    select: typeof payerSelect;
-}>;
+type PayerRecord = Prisma.InsuranceProviderGetPayload<{ select: typeof payerSelect }>;
+type Session = Awaited<ReturnType<typeof requirePortalSession>>;
 
-interface ParsedPayer {
-    nameAr: string;
-    nameEn: string;
-    nphiesPayerId: string;
-    taxNumber: string;
-    isActive: boolean;
-}
-
-/* -------------------------------------------------------------------------- */
-/* Helpers                                                                    */
-/* -------------------------------------------------------------------------- */
-
-function cleanText(value: unknown): string {
+function text(value: unknown): string {
     return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
 }
 
-function validUuid(value: string): boolean {
-    return UUID_PATTERN.test(value);
-}
-
-/** Converts Arabic-Indic and Persian digits to Latin digits. */
 function normalizeDigits(value: string): string {
     return value
-        .replace(/[\u0660-\u0669]/g, (digit) =>
-            String(digit.charCodeAt(0) - 0x0660),
-        )
-        .replace(/[\u06F0-\u06F9]/g, (digit) =>
-            String(digit.charCodeAt(0) - 0x06f0),
-        );
+        .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+        .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06f0));
 }
 
-function failure<T>(
-    error: string,
-    code = "INVALID_INPUT",
-    fieldErrors?: PayerFieldErrors,
-): PayerActionResult<T> {
+function todayInRiyadh(): string {
+    return new Intl.DateTimeFormat("en-CA", {
+        timeZone: "Asia/Riyadh",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+    }).format(new Date());
+}
+
+function fail<T>(error: string, code = "INVALID_INPUT", fieldErrors?: PayerFieldErrors): PayerActionResult<T> {
     return { success: false, error, code, ...(fieldErrors ? { fieldErrors } : {}) };
 }
 
+function notFound<T>(): PayerActionResult<T> {
+    return fail("The requested payer could not be found. Refresh and try again.", "RECORD_NOT_FOUND");
+}
+
+function isOfficialPayer(nphiesPayerId: string | null): boolean {
+    return nphiesPayerId !== null && DIRECTORY_IDS.has(nphiesPayerId);
+}
+
+function isLapsed(record: { autoSuspendOnExpiry: boolean; contractExpiryDate: Date | null }): boolean {
+    return (
+        record.autoSuspendOnExpiry &&
+        record.contractExpiryDate !== null &&
+        record.contractExpiryDate.toISOString().slice(0, 10) < todayInRiyadh()
+    );
+}
+
 function mapPayer(record: PayerRecord): PayerRow {
+    const operational = record.isActive && !isLapsed(record);
+
     return {
         id: record.id,
         nameAr: record.nameAr,
         nameEn: record.nameEn,
         nphiesPayerId: record.nphiesPayerId,
         taxNumber: record.taxNumber,
-        logoUrl: record.logoUrl,
         isActive: record.isActive,
+        providerCode: record.providerCode,
+        contractExpiryDate: record.contractExpiryDate?.toISOString().slice(0, 10) ?? null,
+        autoSuspendOnExpiry: record.autoSuspendOnExpiry,
+        contractFileName: record.contractFileName,
+        classCount: record.policies.length,
+        activeClassCount: operational ? record.policies.filter((item) => item.isActive).length : 0,
         patientCount: record._count.patients,
+        isOfficial: isOfficialPayer(record.nphiesPayerId),
         createdAt: record.createdAt.toISOString(),
     };
 }
 
-async function authorize() {
+function databaseError<T>(action: string, error: unknown): PayerActionResult<T> {
+    console.error(`[${action}]`, error);
+
+    if (error instanceof Prisma.PrismaClientKnownRequestError) {
+        if (error.code === "P2002") {
+            return fail("A payer with the same name, NPHIES ID or tax number already exists.", "DUPLICATE_RECORD");
+        }
+        if (error.code === "P2003") return fail("This payer is still referenced by other records.", "HAS_RELATED_RECORDS");
+        if (error.code === "P2025") return notFound();
+    }
+
+    return fail("The operation could not be completed. Please try again.", "DATABASE_ERROR");
+}
+
+async function withAdmin<T>(
+    action: string,
+    task: (session: Session) => Promise<PayerActionResult<T>>,
+): Promise<PayerActionResult<T>> {
+    let session: Session;
+
     try {
-        return await requirePortalSession("admin");
+        session = await requirePortalSession("admin");
     } catch (error) {
-        console.error("[payers] Authorization failed", error);
-        return null;
+        console.error(`[${action}] Authorization failed`, error);
+        return fail("Your session has expired. Sign in and try again.", "UNAUTHORIZED");
+    }
+
+    try {
+        return await task(session);
+    } catch (error) {
+        return databaseError(action, error);
     }
 }
 
-function unauthorized<T>(): PayerActionResult<T> {
-    return failure(
-        "Your session has expired. Sign in and try again.",
-        "UNAUTHORIZED",
-    );
+/**
+ * AuditLog is clinic-scoped by the tenant guard, so a clinic that belongs to the organization is resolved first.
+ * Prefers the clinic on the session; otherwise falls back to the organization's first (active) clinic.
+ */
+async function resolveAuditClinicId(session: Session): Promise<string | null> {
+    const { organizationId } = session;
+    const sessionClinicId = (session as unknown as { clinicId?: string | null }).clinicId;
+
+    if (typeof sessionClinicId === "string" && UUID_PATTERN.test(sessionClinicId)) {
+        const owned = await prisma.clinic.findFirst({
+            where: { id: sessionClinicId, organizationId },
+            select: { id: true },
+        });
+        if (owned) return owned.id;
+    }
+
+    const fallback = await prisma.clinic.findFirst({
+        where: { organizationId },
+        select: { id: true },
+        orderBy: [{ isActive: "desc" }, { id: "asc" }],
+    });
+
+    return fallback?.id ?? null;
 }
 
-function notFound<T>(): PayerActionResult<T> {
-    return failure(
-        "The requested payer could not be found. Refresh and try again.",
-        "RECORD_NOT_FOUND",
-    );
+/** Best-effort audit trail; a logging failure never fails (or falsely reports a failure of) the user's action. */
+async function writeAudit(
+    session: Session,
+    actionType: AuditActionType,
+    recordId: string,
+    metadata: Prisma.InputJsonValue,
+): Promise<void> {
+    try {
+        const userId = (session as unknown as { userId?: string }).userId;
+        if (!userId || !UUID_PATTERN.test(userId)) return;
+
+        const [requestHeaders, clinicId] = await Promise.all([headers(), resolveAuditClinicId(session)]);
+
+        await prisma.auditLog.create({
+            data: {
+                organizationId: session.organizationId,
+                ...(clinicId ? { clinicId } : {}),
+                userId,
+                actionType,
+                targetTable: "insurance_providers",
+                recordId,
+                ipAddress: requestHeaders.get("x-forwarded-for")?.split(",")[0]?.trim() ?? null,
+                userAgent: requestHeaders.get("user-agent"),
+                metadata,
+            },
+        });
+    } catch (error) {
+        console.error("[payers] audit log failed", error);
+    }
 }
 
-// MODIFIED: removed `getOrganizationClinicIds` and `resolveWriteClinicId`
-// (and the now-unused `PortalSession` type). Payers are organization-wide.
+function findOwned(organizationId: string, id: string) {
+    return UUID_PATTERN.test(id)
+        ? prisma.insuranceProvider.findFirst({ where: { id, organizationId }, select: payerSelect })
+        : Promise.resolve(null);
+}
 
-function parsePayerInput(
-    input: unknown,
-):
-    | { ok: true; value: ParsedPayer }
-    | { ok: false; fieldErrors: PayerFieldErrors } {
-    const source = (
-        input && typeof input === "object" ? input : {}
-    ) as Partial<Record<keyof PayerFormInput, unknown>>;
+type Tx = Omit<typeof prisma, "$connect" | "$disconnect" | "$on" | "$transaction" | "$use" | "$extends">;
 
-    const fieldErrors: PayerFieldErrors = {};
+/** Creates the four standard network classes (inactive, rules not configured). Existing tiers are kept. */
+async function seedStandardClasses(
+    tx: Tx,
+    organizationId: string,
+    providerId: string,
+): Promise<number> {
+    const result = await tx.insurancePolicy.createMany({
+        data: STANDARD_CLASSES.map((item) => ({
+            organizationId,
+            providerId,
+            nameEn: item.nameEn,
+            nameAr: item.nameAr,
+            networkName: item.networkName,
+            standardTier: item.standardTier,
+            rulesConfigured: false,
+            copayType: PolicyCopayType.PERCENTAGE,
+            copayValue: new Prisma.Decimal(0),
+            isActive: false,
+            preApprovalConsultation: false,
+            preApprovalServices: false,
+        })),
+        skipDuplicates: true,
+    });
 
-    let nameAr = cleanText(source.nameAr).slice(0, 120);
-    let nameEn = cleanText(source.nameEn).slice(0, 120);
+    return result.count;
+}
 
-    // The schema requires both names. When only one is provided the other one
-    // falls back to it, so a payer can be created with a single name.
+function parsePayer(input: PayerFormInput) {
+    const errors: PayerFieldErrors = {};
+    let nameAr = text(input?.nameAr).slice(0, 160);
+    let nameEn = text(input?.nameEn).slice(0, 160);
+
     if (!nameAr && !nameEn) {
-        fieldErrors.nameEn = "Enter the insurance company name.";
-        fieldErrors.nameAr = "Enter the insurance company name.";
+        errors.nameAr = errors.nameEn = "Enter the insurance company name.";
     } else {
-        if (!nameAr) nameAr = nameEn;
-        if (!nameEn) nameEn = nameAr;
-
-        if (!COMPANY_NAME_PATTERN.test(nameAr)) {
-            fieldErrors.nameAr = "The Arabic name contains invalid characters.";
-        }
-
-        if (!COMPANY_NAME_PATTERN.test(nameEn)) {
-            fieldErrors.nameEn = "The English name contains invalid characters.";
-        }
+        nameAr ||= nameEn;
+        nameEn ||= nameAr;
+        if (!NAME_PATTERN.test(nameAr)) errors.nameAr = "The Arabic name contains invalid characters.";
+        if (!NAME_PATTERN.test(nameEn)) errors.nameEn = "The English name contains invalid characters.";
     }
 
-    const nphiesPayerId = cleanText(source.nphiesPayerId)
-        .replace(/\s+/g, "")
-        .toUpperCase();
+    const nphiesPayerId = normalizeDigits(text(input?.nphiesPayerId)).replace(/\s/g, "").toUpperCase();
+    if (!NPHIES_PATTERN.test(nphiesPayerId)) errors.nphiesPayerId = "Enter a valid NPHIES Payer ID.";
+    else if (DIRECTORY_IDS.has(nphiesPayerId)) errors.nphiesPayerId = OFFICIAL_ID_MESSAGE;
 
-    if (!nphiesPayerId) {
-        fieldErrors.nphiesPayerId = "The NPHIES Payer ID is required.";
-    } else if (!NPHIES_ID_PATTERN.test(nphiesPayerId)) {
-        fieldErrors.nphiesPayerId =
-            "Use 2–40 letters, digits, dots, dashes or underscores (e.g. NPH-BUPA-01).";
-    }
-
-    const taxNumber = normalizeDigits(cleanText(source.taxNumber)).replace(
-        /[\s-]/g,
-        "",
-    );
-
-    if (!taxNumber) {
-        fieldErrors.taxNumber = "The tax registration number is required.";
-    } else if (!TAX_NUMBER_PATTERN.test(taxNumber)) {
-        fieldErrors.taxNumber =
-            "Enter a valid 15-digit ZATCA number starting and ending with 3.";
-    }
-
-    let isActive = true;
-
-    if (source.isActive !== undefined) {
-        if (typeof source.isActive !== "boolean") {
-            return {
-                ok: false,
-                fieldErrors: { ...fieldErrors },
-            };
-        }
-
-        isActive = source.isActive;
-    }
-
-    if (Object.keys(fieldErrors).length > 0) {
-        return { ok: false, fieldErrors };
+    const taxNumber = normalizeDigits(text(input?.taxNumber)).replace(/[\s-]/g, "");
+    if (taxNumber && !TAX_PATTERN.test(taxNumber)) {
+        errors.taxNumber = "Enter a valid 15-digit ZATCA number starting and ending with 3.";
     }
 
     return {
-        ok: true,
-        value: { nameAr, nameEn, nphiesPayerId, taxNumber, isActive },
+        errors,
+        data: { nameAr, nameEn, nphiesPayerId, taxNumber: taxNumber || null },
     };
 }
 
-// MODIFIED: signature no longer takes `clinicIds`; scoped by organizationId only.
 async function findConflicts(
     organizationId: string,
-    value: ParsedPayer,
+    data: ReturnType<typeof parsePayer>["data"],
     excludeId?: string,
 ): Promise<PayerFieldErrors> {
     const rows = await prisma.insuranceProvider.findMany({
@@ -264,444 +365,294 @@ async function findConflicts(
             organizationId,
             ...(excludeId ? { id: { not: excludeId } } : {}),
             OR: [
-                { nameEn: { equals: value.nameEn, mode: "insensitive" } },
-                { nphiesPayerId: value.nphiesPayerId },
-                { taxNumber: value.taxNumber },
+                { nameEn: { equals: data.nameEn, mode: "insensitive" } },
+                { nphiesPayerId: data.nphiesPayerId },
+                ...(data.taxNumber ? [{ taxNumber: data.taxNumber }] : []),
             ],
         },
-        select: {
-            nameEn: true,
-            nphiesPayerId: true,
-            taxNumber: true,
-        },
+        select: { nameEn: true, nphiesPayerId: true, taxNumber: true },
     });
-
     const errors: PayerFieldErrors = {};
 
     for (const row of rows) {
-        if (row.nameEn.toLowerCase() === value.nameEn.toLowerCase()) {
-            errors.nameEn = "A payer with this English name already exists.";
-        }
-
-        if (row.nphiesPayerId === value.nphiesPayerId) {
-            errors.nphiesPayerId = "This NPHIES Payer ID is already registered.";
-        }
-
-        if (row.taxNumber === value.taxNumber) {
-            errors.taxNumber =
-                "This tax registration number is already registered.";
-        }
+        if (row.nameEn.toLowerCase() === data.nameEn.toLowerCase()) errors.nameEn = "A payer with this English name already exists.";
+        if (row.nphiesPayerId === data.nphiesPayerId) errors.nphiesPayerId = "This NPHIES Payer ID is already registered.";
+        if (data.taxNumber && row.taxNumber === data.taxNumber) errors.taxNumber = "This tax number is already registered.";
     }
 
     return errors;
 }
 
-function duplicateFieldErrors(
-    error: Prisma.PrismaClientKnownRequestError,
-): PayerFieldErrors {
-    const target = error.meta?.target;
-    const text = Array.isArray(target)
-        ? target.join(",")
-        : typeof target === "string"
-            ? target
-            : "";
-
-    if (/nphies/i.test(text)) {
-        return { nphiesPayerId: "This NPHIES Payer ID is already registered." };
-    }
-
-    if (/tax/i.test(text)) {
-        return {
-            taxNumber: "This tax registration number is already registered.",
-        };
-    }
-
-    return { nameEn: "A payer with this English name already exists." };
+function validationFailure<T>(errors: PayerFieldErrors): PayerActionResult<T> {
+    const reserved = errors.nphiesPayerId === OFFICIAL_ID_MESSAGE;
+    return fail(Object.values(errors)[0]!, reserved ? "OFFICIAL_ID_RESERVED" : "VALIDATION_FAILED", errors);
 }
 
-function databaseError<T>(action: string, error: unknown): PayerActionResult<T> {
-    console.error(`[${action}]`, error);
+/* ------------------------------------------------------------------ */
+/* Supabase Storage (REST, server-side service key only)               */
+/* ------------------------------------------------------------------ */
 
-    if (error instanceof Prisma.PrismaClientKnownRequestError) {
-        switch (error.code) {
-            case "P2002": {
-                const fieldErrors = duplicateFieldErrors(error);
+function storage() {
+    const url = (process.env.SUPABASE_URL ?? process.env.NEXT_PUBLIC_SUPABASE_URL)?.replace(/\/+$/, "");
+    const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
-                return failure(
-                    Object.values(fieldErrors)[0] ??
-                    "This payer is already registered.",
-                    "DUPLICATE_RECORD",
-                    fieldErrors,
-                );
-            }
-            case "P2003":
-                return failure(
-                    "This payer is still referenced by other records.",
-                    "HAS_RELATED_RECORDS",
-                );
-            case "P2025":
-                return notFound();
-        }
-    }
-
-    return failure(
-        "The operation could not be completed. Please try again.",
-        "DATABASE_ERROR",
-    );
+    return url && key
+        ? { base: `${url}/storage/v1`, headers: { Authorization: `Bearer ${key}`, apikey: key } }
+        : null;
 }
 
-/* -------------------------------------------------------------------------- */
-/* Fetch                                                                      */
-/* -------------------------------------------------------------------------- */
-
-export async function getPayersAction(
-    input: GetPayersInput = {},
-): Promise<PayerActionResult<GetPayersData>> {
-    const session = await authorize();
-
-    if (!session) return unauthorized();
+async function removeObject(path: string): Promise<void> {
+    const config = storage();
+    if (!config) return;
 
     try {
-        const requestedPage =
-            Number.isInteger(input.page) && Number(input.page) > 0
-                ? Number(input.page)
-                : 1;
+        await fetch(`${config.base}/object/${BUCKET}/${path}`, { method: "DELETE", headers: config.headers });
+    } catch (error) {
+        console.error("[payers] contract cleanup failed", error);
+    }
+}
 
-        const pageSize =
-            Number.isInteger(input.pageSize) &&
-                Number(input.pageSize) >= 1 &&
-                Number(input.pageSize) <= MAX_PAGE_SIZE
-                ? Number(input.pageSize)
-                : DEFAULT_PAGE_SIZE;
+/* ------------------------------------------------------------------ */
+/* actions                                                             */
+/* ------------------------------------------------------------------ */
 
-        const search = cleanText(input.search).slice(0, 120);
-        const status: PayerStatusFilter =
-            input.status === "ACTIVE" || input.status === "INACTIVE"
-                ? input.status
-                : "ALL";
-
-        // MODIFIED: removed the clinic lookup and the `clinicId: { in }` filter.
-        const where: Prisma.InsuranceProviderWhereInput = {
-            organizationId: session.organizationId,
-            ...(status === "ACTIVE" ? { isActive: true } : {}),
-            ...(status === "INACTIVE" ? { isActive: false } : {}),
-            ...(search
-                ? {
-                    OR: [
-                        { nameEn: { contains: search, mode: "insensitive" } },
-                        { nameAr: { contains: search, mode: "insensitive" } },
-                        {
-                            nphiesPayerId: {
-                                contains: search,
-                                mode: "insensitive",
-                            },
-                        },
-                        { taxNumber: { contains: normalizeDigits(search) } },
-                    ],
-                }
-                : {}),
-        };
-
-        const total = await prisma.insuranceProvider.count({ where });
-        const totalPages = Math.ceil(total / pageSize);
-        const page = Math.min(requestedPage, Math.max(1, totalPages));
-
-        const rows =
-            total === 0
-                ? []
-                : await prisma.insuranceProvider.findMany({
-                    where,
-                    select: payerSelect,
-                    orderBy: [{ createdAt: "desc" }, { id: "asc" }],
-                    skip: (page - 1) * pageSize,
-                    take: pageSize,
-                });
+export async function getPayersAction(): Promise<PayerActionResult<GetPayersData>> {
+    return withAdmin("getPayersAction", async (session) => {
+        const rows = await prisma.insuranceProvider.findMany({
+            where: { organizationId: session.organizationId },
+            select: payerSelect,
+            orderBy: [{ isActive: "desc" }, { createdAt: "asc" }, { id: "asc" }],
+        });
+        const known = new Set(rows.map((row) => row.nphiesPayerId));
 
         return {
             success: true,
             data: {
                 payers: rows.map(mapPayer),
-                total,
-                page,
-                pageSize,
-                totalPages,
+                missingDirectoryCount: NPHIES_DIRECTORY.filter(([id]) => !known.has(id)).length,
             },
         };
-    } catch (error) {
-        console.error("[getPayersAction]", error);
-
-        return failure(
-            "Unable to load insurance payers. Please refresh the page and try again.",
-            "FETCH_PAYERS_FAILED",
-        );
-    }
+    });
 }
 
-/* -------------------------------------------------------------------------- */
-/* Create                                                                     */
-/* -------------------------------------------------------------------------- */
+/** Adds missing directory companies as inactive; existing records are never modified. */
+export async function importNphiesDirectoryAction(): Promise<PayerActionResult<{ imported: number }>> {
+    return withAdmin("importNphiesDirectoryAction", async (session) => {
+        const result = await prisma.insuranceProvider.createMany({
+            data: NPHIES_DIRECTORY.map(([nphiesPayerId, nameEn, nameAr]) => ({
+                organizationId: session.organizationId,
+                nphiesPayerId,
+                nameEn,
+                nameAr,
+                isActive: false,
+            })),
+            skipDuplicates: true,
+        });
+        await writeAudit(session, AuditActionType.CREATE, session.organizationId, {
+            change: "nphies-directory-import",
+            imported: result.count,
+        });
+
+        return { success: true, data: { imported: result.count } };
+    });
+}
 
 export async function createPayerAction(
-    input: PayerFormInput,
+    input: PayerFormInput & { id: string },
 ): Promise<PayerActionResult<{ payer: PayerRow }>> {
-    const session = await authorize();
+    return withAdmin("createPayerAction", async (session) => {
+        if (!UUID_PATTERN.test(text(input?.id))) return fail("The payer identifier is invalid.", "INVALID_ID");
 
-    if (!session) return unauthorized();
+        const { errors, data } = parsePayer(input);
+        if (Object.keys(errors).length) return validationFailure(errors);
 
-    const parsed = parsePayerInput(input);
-
-    if (!parsed.ok) {
-        return failure(
-            Object.values(parsed.fieldErrors)[0] ??
-            "Review the highlighted fields and try again.",
-            "VALIDATION_FAILED",
-            parsed.fieldErrors,
-        );
-    }
-
-    try {
-        // MODIFIED: no clinic is required any more to create a payer.
-        const conflicts = await findConflicts(
-            session.organizationId,
-            parsed.value,
-        );
-
-        if (Object.keys(conflicts).length > 0) {
-            return failure(
-                Object.values(conflicts)[0] ?? "This payer already exists.",
-                "DUPLICATE_RECORD",
-                conflicts,
-            );
-        }
+        const conflicts = await findConflicts(session.organizationId, data);
+        if (Object.keys(conflicts).length) return fail(Object.values(conflicts)[0]!, "DUPLICATE_RECORD", conflicts);
 
         const created = await prisma.insuranceProvider.create({
-            data: {
-                organizationId: session.organizationId,
-                // MODIFIED: removed `clinicId`
-                nameAr: parsed.value.nameAr,
-                nameEn: parsed.value.nameEn,
-                nphiesPayerId: parsed.value.nphiesPayerId,
-                taxNumber: parsed.value.taxNumber,
-                isActive: parsed.value.isActive,
-            },
+            data: { ...data, id: input.id, organizationId: session.organizationId, isActive: false },
             select: payerSelect,
         });
-
-        revalidatePath(MANAGEMENT_PATH);
+        await writeAudit(session, AuditActionType.CREATE, created.id, { nameEn: created.nameEn });
 
         return { success: true, data: { payer: mapPayer(created) } };
-    } catch (error) {
-        return databaseError("createPayerAction", error);
-    }
+    });
 }
 
-/* -------------------------------------------------------------------------- */
-/* Update                                                                     */
-/* -------------------------------------------------------------------------- */
-
+/** Official NPHIES payers are read-only; only custom companies can be edited. */
 export async function updatePayerAction(
-    input: UpdatePayerInput,
+    payerId: string,
+    input: PayerFormInput,
 ): Promise<PayerActionResult<{ payer: PayerRow }>> {
-    const session = await authorize();
-
-    if (!session) return unauthorized();
-
-    const payerId = cleanText(input?.payerId);
-
-    if (!validUuid(payerId)) {
-        return failure("The selected payer is invalid.", "INVALID_PAYER");
-    }
-
-    const parsed = parsePayerInput(input);
-
-    if (!parsed.ok) {
-        return failure(
-            Object.values(parsed.fieldErrors)[0] ??
-            "Review the highlighted fields and try again.",
-            "VALIDATION_FAILED",
-            parsed.fieldErrors,
-        );
-    }
-
-    try {
-        // MODIFIED: organization-only scope (no clinic ids).
-        const existing = await prisma.insuranceProvider.findFirst({
-            where: {
-                id: payerId,
-                organizationId: session.organizationId,
-            },
-            select: { id: true },
-        });
-
+    return withAdmin("updatePayerAction", async (session) => {
+        const existing = await findOwned(session.organizationId, text(payerId));
         if (!existing) return notFound();
+        if (isOfficialPayer(existing.nphiesPayerId)) return fail(OFFICIAL_LOCKED_MESSAGE, "OFFICIAL_LOCKED");
 
-        const conflicts = await findConflicts(
-            session.organizationId,
-            parsed.value,
-            existing.id,
-        );
+        const { errors, data } = parsePayer(input);
+        if (Object.keys(errors).length) return validationFailure(errors);
 
-        if (Object.keys(conflicts).length > 0) {
-            return failure(
-                Object.values(conflicts)[0] ?? "This payer already exists.",
-                "DUPLICATE_RECORD",
-                conflicts,
-            );
-        }
+        const conflicts = await findConflicts(session.organizationId, data, existing.id);
+        if (Object.keys(conflicts).length) return fail(Object.values(conflicts)[0]!, "DUPLICATE_RECORD", conflicts);
 
         const updated = await prisma.insuranceProvider.update({
-            where: {
-                id: existing.id,
-                organizationId: session.organizationId,
-            },
-            data: {
-                nameAr: parsed.value.nameAr,
-                nameEn: parsed.value.nameEn,
-                nphiesPayerId: parsed.value.nphiesPayerId,
-                taxNumber: parsed.value.taxNumber,
-                ...(input.isActive !== undefined
-                    ? { isActive: parsed.value.isActive }
-                    : {}),
-            },
+            where: { id: existing.id, organizationId: session.organizationId },
+            data,
             select: payerSelect,
         });
-
-        revalidatePath(MANAGEMENT_PATH);
+        await writeAudit(session, AuditActionType.UPDATE, updated.id, { change: "details" });
 
         return { success: true, data: { payer: mapPayer(updated) } };
-    } catch (error) {
-        return databaseError("updatePayerAction", error);
-    }
+    });
 }
 
-/* -------------------------------------------------------------------------- */
-/* Toggle status                                                              */
-/* -------------------------------------------------------------------------- */
+/** Saves the contract, activates the company and seeds the four standard classes (never overwriting existing ones). */
+export async function saveContractAction(input: ContractInput): Promise<PayerActionResult<{ payer: PayerRow }>> {
+    return withAdmin("saveContractAction", async (session) => {
+        const { organizationId } = session;
+        const existing = await prisma.insuranceProvider.findFirst({
+            where: { id: UUID_PATTERN.test(text(input?.payerId)) ? text(input.payerId) : "", organizationId },
+            select: { id: true, nphiesPayerId: true },
+        });
+        if (!existing) return notFound();
+        if (!existing.nphiesPayerId) return fail("Add the NPHIES Payer ID before activating.", "NPHIES_REQUIRED");
 
+        const providerCode = text(input.providerCode).toUpperCase();
+        if (!PROVIDER_CODE_PATTERN.test(providerCode)) return fail("Enter a valid provider code.", "INVALID_PROVIDER_CODE");
+
+        const expiryText = text(input.contractExpiryDate);
+        const expiry = new Date(`${expiryText}T00:00:00.000Z`);
+        if (
+            !/^20\d{2}-\d{2}-\d{2}$/.test(expiryText) ||
+            Number.isNaN(expiry.getTime()) ||
+            expiry.toISOString().slice(0, 10) !== expiryText
+        ) {
+            return fail("Enter a valid contract expiry date.", "INVALID_EXPIRY");
+        }
+        if (typeof input.autoSuspendOnExpiry !== "boolean") return fail("The request is invalid.");
+        if (input.autoSuspendOnExpiry && expiryText < todayInRiyadh()) {
+            return fail("This contract has expired. Extend the expiry date first.", "CONTRACT_EXPIRED");
+        }
+
+        const updated = await prisma.$transaction(async (tx) => {
+            await tx.insuranceProvider.update({
+                where: { id: existing.id, organizationId },
+                data: {
+                    providerCode,
+                    contractExpiryDate: expiry,
+                    autoSuspendOnExpiry: input.autoSuspendOnExpiry,
+                    isActive: true,
+                },
+            });
+            await seedStandardClasses(tx, organizationId, existing.id);
+
+            return tx.insuranceProvider.findFirstOrThrow({
+                where: { id: existing.id, organizationId },
+                select: payerSelect,
+            });
+        });
+
+        await writeAudit(session, AuditActionType.UPDATE, updated.id, {
+            change: "contract",
+            providerCode,
+            contractExpiryDate: expiryText,
+            autoSuspendOnExpiry: input.autoSuspendOnExpiry,
+        });
+
+        return { success: true, data: { payer: mapPayer(updated) } };
+    });
+}
+
+/** Activating seeds the standard classes; deactivating switches every class of the company off. */
 export async function setPayerActiveStatusAction(
     payerId: string,
     isActive: boolean,
 ): Promise<PayerActionResult<{ payer: PayerRow }>> {
-    const session = await authorize();
+    return withAdmin("setPayerActiveStatusAction", async (session) => {
+        const { organizationId } = session;
+        if (typeof isActive !== "boolean") return fail("The requested status is invalid.", "INVALID_STATUS");
 
-    if (!session) return unauthorized();
-
-    const id = cleanText(payerId);
-
-    if (!validUuid(id)) {
-        return failure("The selected payer is invalid.", "INVALID_PAYER");
-    }
-
-    if (typeof isActive !== "boolean") {
-        return failure("The requested status is invalid.", "INVALID_STATUS");
-    }
-
-    try {
-        // MODIFIED: organization-only scope (no clinic ids).
-        const existing = await prisma.insuranceProvider.findFirst({
-            where: {
-                id,
-                organizationId: session.organizationId,
-            },
-            select: { id: true },
-        });
-
+        const existing = await findOwned(organizationId, text(payerId));
         if (!existing) return notFound();
 
-        const updated = await prisma.insuranceProvider.update({
-            where: {
-                id: existing.id,
-                organizationId: session.organizationId,
-            },
-            data: { isActive },
-            select: payerSelect,
-        });
-
-        revalidatePath(MANAGEMENT_PATH);
-
-        return { success: true, data: { payer: mapPayer(updated) } };
-    } catch (error) {
-        return databaseError("setPayerActiveStatusAction", error);
-    }
-}
-
-/* -------------------------------------------------------------------------- */
-/* Delete                                                                     */
-/* -------------------------------------------------------------------------- */
-
-export async function deletePayerAction(
-    payerId: string,
-): Promise<PayerActionResult<{ id: string }>> {
-    const session = await authorize();
-
-    if (!session) return unauthorized();
-
-    const id = cleanText(payerId);
-
-    if (!validUuid(id)) {
-        return failure("The selected payer is invalid.", "INVALID_PAYER");
-    }
-
-    try {
-        const result = await prisma.$transaction(
-            async (tx) => {
-                // FIX: patient count comes from the relation `_count` (no direct
-                // Patient query, so the clinicId tenant guard is not triggered).
-                const payer = await tx.insuranceProvider.findFirst({
-                    where: {
-                        id,
-                        organizationId: session.organizationId,
-                    },
-                    select: {
-                        id: true,
-                        _count: { select: { patients: true } },
-                    },
-                });
-
-                if (!payer) {
-                    return { status: "not-found" as const };
-                }
-
-                // Patients reference payers with ON DELETE SET NULL, which would
-                // silently strip their insurance. Block deletion instead.
-                const patientCount = payer._count.patients;
-
-                if (patientCount > 0) {
-                    return {
-                        status: "has-patients" as const,
-                        patientCount,
-                    };
-                }
-
-                await tx.insuranceProvider.delete({
-                    where: {
-                        id: payer.id,
-                        organizationId: session.organizationId,
-                    },
-                });
-
-                return { status: "deleted" as const, id: payer.id };
-            },
-            {
-                maxWait: 10_000,
-                timeout: 20_000,
-            },
-        );
-
-        if (result.status === "not-found") return notFound();
-
-        if (result.status === "has-patients") {
-            return failure(
-                `This payer is assigned to ${result.patientCount} patient${result.patientCount === 1 ? "" : "s"
-                } and cannot be deleted. Deactivate it instead.`,
-                "HAS_PATIENTS",
-            );
+        if (isActive) {
+            const current = mapPayer(existing);
+            if (!current.providerCode || !current.contractExpiryDate) {
+                return fail("Complete the contract settings before activating.", "CONTRACT_REQUIRED");
+            }
+            if (current.autoSuspendOnExpiry && current.contractExpiryDate < todayInRiyadh()) {
+                return fail("This contract has expired. Extend the expiry date first.", "CONTRACT_EXPIRED");
+            }
         }
 
-        revalidatePath(MANAGEMENT_PATH);
+        const updated = await prisma.$transaction(async (tx) => {
+            await tx.insuranceProvider.update({
+                where: { id: existing.id, organizationId },
+                data: { isActive },
+            });
 
-        return { success: true, data: { id: result.id } };
-    } catch (error) {
-        return databaseError("deletePayerAction", error);
-    }
+            if (isActive) {
+                await seedStandardClasses(tx, organizationId, existing.id);
+            } else {
+                await tx.insurancePolicy.updateMany({
+                    where: { organizationId, providerId: existing.id, isActive: true },
+                    data: { isActive: false },
+                });
+            }
+
+            return tx.insuranceProvider.findFirstOrThrow({
+                where: { id: existing.id, organizationId },
+                select: payerSelect,
+            });
+        });
+        await writeAudit(session, AuditActionType.UPDATE, updated.id, { change: "status", isActive });
+
+        return { success: true, data: { payer: mapPayer(updated) } };
+    });
+}
+
+/** Official payers cannot be deleted; custom payers can be deleted when their classes are untouched standard seeds. */
+export async function deletePayerAction(payerId: string): Promise<PayerActionResult<{ id: string }>> {
+    return withAdmin("deletePayerAction", async (session) => {
+        const { organizationId } = session;
+        const existing = await findOwned(organizationId, text(payerId));
+        if (!existing) return notFound();
+        if (isOfficialPayer(existing.nphiesPayerId)) return fail(OFFICIAL_LOCKED_MESSAGE, "OFFICIAL_LOCKED");
+
+        // Patients use ON DELETE SET NULL, so deleting would silently strip their insurance.
+        if (existing._count.patients > 0) return fail("This payer has patients. Deactivate it instead.", "HAS_PATIENTS");
+
+        const policies = await prisma.insurancePolicy.findMany({
+            where: { organizationId, providerId: existing.id },
+            select: {
+                id: true,
+                isActive: true,
+                rulesConfigured: true,
+                standardTier: true,
+                _count: { select: { patients: true, servicePrices: true } },
+            },
+        });
+        const inUse = policies.some(
+            (item) =>
+                item.isActive ||
+                item.rulesConfigured ||
+                item.standardTier === null ||
+                item._count.patients > 0 ||
+                item._count.servicePrices > 0,
+        );
+        if (inUse) return fail("Delete this payer's classes first.", "HAS_CLASSES");
+
+        await prisma.$transaction(async (tx) => {
+            await tx.insurancePolicy.deleteMany({
+                where: { organizationId, providerId: existing.id, id: { in: policies.map((item) => item.id) } },
+            });
+            await tx.insuranceProvider.delete({ where: { id: existing.id, organizationId } });
+        });
+
+        // The record is already gone: nothing below may turn this into a failure (the row is read before deleting, never after).
+        if (existing.contractFilePath) await removeObject(existing.contractFilePath);
+        await writeAudit(session, AuditActionType.DELETE, existing.id, { nameEn: existing.nameEn });
+
+        return { success: true, data: { id: existing.id } };
+    });
 }

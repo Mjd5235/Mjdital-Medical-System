@@ -1,3 +1,42 @@
+// prisma/schema.prisma
+//
+// STATUS: this delivery has NOT been compiled or run. Run `npx prisma validate`, `npx tsc --noEmit`
+// and `npm run build` before deploying.
+//
+// FILES
+//   prisma/schema.prisma
+//   lib/insurance/shared.ts            (new)
+//   lib/insurance/server.ts            (new)
+//   app/admin/insurance/payers/actions.ts
+//   app/admin/insurance/policies/actions.ts
+//   components/insurance/ui.tsx        (new)
+//   app/admin/insurance/payers/payers.tsx
+//   app/admin/insurance/policies/policies.tsx
+//
+// SETUP
+// 1) npx prisma migrate dev --name standard_network_classes
+// 2) Run once in the Supabase SQL editor, after the migration (back up first):
+//    insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+//    values ('insurance-contracts', 'insurance-contracts', false, 10485760, '{application/pdf}')
+//    on conflict (id) do nothing;
+//    alter table insurance_policy_clinic_exclusions enable row level security;
+//    update insurance_policies set is_active = false
+//     where expiry_date < (now() at time zone 'Asia/Riyadh')::date;
+//    update insurance_policies set expiry_date = null where expiry_date is not null;
+//    update insurance_policies p set is_active = false
+//      from insurance_providers c where c.id = p.provider_id and c.is_active = false;
+// 3) Server env: SUPABASE_URL (or NEXT_PUBLIC_SUPABASE_URL) and SUPABASE_SERVICE_ROLE_KEY.
+// 4) Payers that are already active receive the four standard classes the next time their
+//    contract settings are saved.
+//
+// REQUIRED IN OTHER MODULES (booking, check-in, pricing, claims)
+// - A class covers a patient only when the class is active AND its payer is active and not lapsed
+//   (autoSuspendOnExpiry = true AND contractExpiryDate < today in Riyadh means lapsed).
+// - InsurancePolicy.policyNumber is now nullable.
+// - Stop reading InsurancePolicy.expiryDate, InsuranceProvider.logoUrl and InsuranceProvider.benefits.
+// - rulesConfigured = false means the co-pay has not been reviewed yet. Do not treat it as 0%.
+// - Apply the class pre-approval rules and clinic exclusions.
+
 generator client {
   provider        = "prisma-client-js"
   previewFeatures = ["relationJoins"]
@@ -398,10 +437,11 @@ model Clinic {
   appointments Appointment[]
   auditLogs    AuditLog[]
   invoices     Invoice[]
-  // MODIFIED: removed `insuranceProviders` and `insurancePolicies` back-relations (payers/policies are organization-wide now).
-  services      Service[]
-  servicePrices ServicePrice[]
-  shifts        Shift[]
+  // Payers and policies are organization-wide; clinics only appear as per-class exclusions.
+  insuranceExclusions InsurancePolicyClinicExclusion[]
+  services            Service[]
+  servicePrices       ServicePrice[]
+  shifts              Shift[]
 
   @@index([organizationId, isActive, nameEn])
   @@map("clinics")
@@ -503,9 +543,9 @@ model User {
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
 
-  doctor       Doctor?
-  auditLogs    AuditLog[]
-  appointments Appointment[] @relation("AppointmentCreatedBy")
+  doctor           Doctor?
+  auditLogs        AuditLog[]
+  appointments     Appointment[]           @relation("AppointmentCreatedBy")
   onboardingTokens DoctorOnboardingToken[]
 
   @@unique([organizationId, email])
@@ -525,28 +565,28 @@ model User {
 ///   من هذه القيمة داخل الموعد/الفاتورة، فلا يغيّر تعديل السعر لاحقاً الفواتير السابقة.
 
 model Doctor {
-  id                 String                @id @default(uuid()) @db.Uuid
-  organizationId     String                @map("organization_id") @db.Uuid
-  clinicId           String?               @map("clinic_id") @db.Uuid
-  userId             String?               @unique @map("user_id") @db.Uuid
-  fullNameAr         String                @map("full_name_ar")
-  fullNameEn         String                @map("full_name_en")
-  specialtyAr        String                @map("specialty_ar")
-  specialtyEn        String                @map("specialty_en")
-  nationalId         String                @map("national_id")
-  identityType       IdentityType          @map("identity_type")
+  id                 String                 @id @default(uuid()) @db.Uuid
+  organizationId     String                 @map("organization_id") @db.Uuid
+  clinicId           String?                @map("clinic_id") @db.Uuid
+  userId             String?                @unique @map("user_id") @db.Uuid
+  fullNameAr         String                 @map("full_name_ar")
+  fullNameEn         String                 @map("full_name_en")
+  specialtyAr        String                 @map("specialty_ar")
+  specialtyEn        String                 @map("specialty_en")
+  nationalId         String                 @map("national_id")
+  identityType       IdentityType           @map("identity_type")
   professionalRank   DoctorProfessionalRank @map("professional_rank")
-  scfhsLicenseNumber String                @map("scfhs_license_number")
-  commissionRate     Decimal               @default(0) @map("commission_rate") @db.Decimal(5, 2)
-  consultationFee    Decimal               @default(0) @map("consultation_fee") @db.Decimal(12, 2)
-  presence           DoctorPresence        @default(AVAILABLE)
-  isActive           Boolean               @default(true) @map("is_active")
-  createdAt          DateTime              @default(now()) @map("created_at")
-  updatedAt          DateTime              @updatedAt @map("updated_at")
+  scfhsLicenseNumber String                 @map("scfhs_license_number")
+  commissionRate     Decimal                @default(0) @map("commission_rate") @db.Decimal(5, 2)
+  consultationFee    Decimal                @default(0) @map("consultation_fee") @db.Decimal(12, 2)
+  presence           DoctorPresence         @default(AVAILABLE)
+  isActive           Boolean                @default(true) @map("is_active")
+  createdAt          DateTime               @default(now()) @map("created_at")
+  updatedAt          DateTime               @updatedAt @map("updated_at")
 
-  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
-  clinic       Clinic?      @relation(fields: [clinicId], references: [id], onDelete: SetNull)
-  user         User?        @relation(fields: [userId], references: [id], onDelete: SetNull)
+  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  clinic       Clinic?       @relation(fields: [clinicId], references: [id], onDelete: SetNull)
+  user         User?         @relation(fields: [userId], references: [id], onDelete: SetNull)
   services     Service[]
   appointments Appointment[]
   shifts       Shift[]
@@ -706,11 +746,23 @@ model InsuranceProvider {
   nphiesPayerId  String?  @map("nphies_payer_id")
   /// 15-digit ZATCA tax (VAT) registration number.
   taxNumber      String?  @map("tax_number") @db.VarChar(15)
-  /// Optional public logo URL shown in the payers table.
+  /// Deprecated: the insurance screens render a generated monogram badge. Kept to avoid data loss.
   logoUrl        String?  @map("logo_url")
-  isActive       Boolean  @default(true) @map("is_active")
-  createdAt      DateTime @default(now()) @map("created_at")
-  updatedAt      DateTime @updatedAt @map("updated_at")
+  isActive       Boolean  @default(false) @map("is_active")
+
+  /// Code the payer assigned to this center.
+  providerCode        String?   @map("provider_code") @db.VarChar(40)
+  contractExpiryDate  DateTime? @map("contract_expiry_date") @db.Date
+  /// Suspend patient intake after the contract end date.
+  autoSuspendOnExpiry Boolean   @default(true) @map("auto_suspend_on_expiry")
+  /// Object path inside the private "insurance-contracts" bucket.
+  contractFilePath    String?   @map("contract_file_path") @db.VarChar(512)
+  contractFileName    String?   @map("contract_file_name") @db.VarChar(255)
+  /// Deprecated: coverage, co-pay and pre-approval rules live on InsurancePolicy. Kept to avoid data loss.
+  benefits            Json?
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
 
@@ -721,38 +773,67 @@ model InsuranceProvider {
   @@unique([organizationId, nphiesPayerId])
   @@unique([organizationId, taxNumber])
   @@index([organizationId])
+  @@index([organizationId, isActive])
   @@map("insurance_providers")
 }
 
+/// فئة التأمين (Class) ضمن شركة تأمين: isActive هو قبولها في المركز.
+/// - standardTier: VIP | NW1 | NW2 | NW3 للفئات القياسية المُنشأة تلقائياً، و NULL للفئات المخصصة.
+/// - policyNumber: رمز داخلي اختياري للفئة.
+/// - networkName: رمز شبكة نفيس (إلزامي في التطبيق، ويبقى اختيارياً هنا للسجلات القديمة).
 model InsurancePolicy {
   id              String          @id @default(uuid()) @db.Uuid
   organizationId  String          @map("organization_id") @db.Uuid
   providerId      String          @map("provider_id") @db.Uuid
   nameEn          String          @map("name_en")
   nameAr          String?         @map("name_ar")
-  policyNumber    String          @map("policy_number") @db.VarChar(60)
+  policyNumber    String?         @map("policy_number") @db.VarChar(60)
+  /// NPHIES network code, e.g. VIP / NW1 / NW2.
+  networkName     String?         @map("network_name") @db.VarChar(40)
+  standardTier    String?         @map("standard_tier") @db.VarChar(10)
+  /// False for auto-seeded classes until an admin saves their coverage rules.
+  rulesConfigured Boolean         @default(true) @map("rules_configured")
   copayType       PolicyCopayType @default(PERCENTAGE) @map("copay_type")
   copayValue      Decimal         @map("copay_value") @db.Decimal(12, 2)
   maxPatientShare Decimal?        @map("max_patient_share") @db.Decimal(12, 2)
+  /// Deprecated: classes inherit InsuranceProvider.contractExpiryDate.
   expiryDate      DateTime?       @map("expiry_date") @db.Date
-  isActive        Boolean         @default(true) @map("is_active")
-  createdAt       DateTime        @default(now()) @map("created_at")
-  updatedAt       DateTime        @updatedAt @map("updated_at")
+  isActive        Boolean         @default(false) @map("is_active")
+
+  preApprovalConsultation Boolean @default(false) @map("pre_approval_consultation")
+  preApprovalServices     Boolean @default(false) @map("pre_approval_services")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
 
   organization Organization      @relation(fields: [organizationId], references: [id], onDelete: Restrict)
   provider     InsuranceProvider @relation(fields: [providerId], references: [id], onDelete: Restrict)
 
-  patients      Patient[]
-  servicePrices ServicePrice[]
+  patients        Patient[]
+  servicePrices   ServicePrice[]
+  excludedClinics InsurancePolicyClinicExclusion[]
 
   @@unique([providerId, policyNumber])
+  @@unique([providerId, standardTier])
   @@index([organizationId])
-  // MODIFIED: removed @@index([organizationId, clinicId])
   @@index([organizationId, providerId])
   @@index([organizationId, policyNumber])
   @@index([organizationId, isActive])
-  @@index([organizationId, expiryDate])
   @@map("insurance_policies")
+}
+
+/// العيادات المستثناة من تغطية فئة تأمين محددة.
+model InsurancePolicyClinicExclusion {
+  policyId  String   @map("policy_id") @db.Uuid
+  clinicId  String   @map("clinic_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at")
+
+  policy InsurancePolicy @relation(fields: [policyId], references: [id], onDelete: Cascade)
+  clinic Clinic          @relation(fields: [clinicId], references: [id], onDelete: Cascade)
+
+  @@id([policyId, clinicId])
+  @@index([clinicId])
+  @@map("insurance_policy_clinic_exclusions")
 }
 
 /// الفواتير مع الحقول الأساسية اللازمة للتكامل المستقبلي مع ZATCA.

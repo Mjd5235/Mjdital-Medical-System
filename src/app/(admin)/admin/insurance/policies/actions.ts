@@ -1,3 +1,4 @@
+// app/admin/insurance/policies/actions.ts
 "use server";
 
 import { AuditActionType, PolicyCopayType, Prisma } from "@prisma/client";
@@ -5,12 +6,12 @@ import { headers } from "next/headers";
 import { prisma } from "@/lib/db/prisma";
 import { requirePortalSession } from "@/lib/auth/guard";
 
-const MAX_POLICIES = 1000;
-const MAX_MONEY = "9999999999.99";
-const DUPLICATE_NUMBER_MESSAGE =
-    "This policy number is already registered for this payer. Please change it.";
+/* ------------------------------------------------------------------ */
+/* types                                                               */
+/* ------------------------------------------------------------------ */
 
 export type PolicyCopayTypeValue = "PERCENTAGE" | "FIXED_AMOUNT";
+export type StandardTierCode = "VIP" | "NW1" | "NW2" | "NW3";
 
 export interface PolicyActionResult<T> {
     success: boolean;
@@ -21,161 +22,114 @@ export interface PolicyActionResult<T> {
 
 export interface PolicyProviderOption {
     id: string;
-    // MODIFIED: removed `clinicId`
     nameEn: string;
     nameAr: string;
-    logoUrl: string | null;
+    nphiesPayerId: string | null;
+    providerCode: string | null;
+    contractExpiryDate: string | null;
+    /** Active and not suspended by an expired contract. */
+    isOperational: boolean;
+}
+
+export interface PolicyClinicOption {
+    id: string;
+    nameEn: string;
+    nameAr: string;
     isActive: boolean;
 }
 
 export interface PolicyRow {
     id: string;
-    // MODIFIED: removed `clinicId`
     providerId: string;
-    providerNameEn: string;
-    providerNameAr: string;
-    providerLogoUrl: string | null;
     nameEn: string;
     nameAr: string | null;
-    policyNumber: string;
+    /** Internal class code (optional). */
+    policyNumber: string | null;
+    /** NPHIES network code. */
+    networkName: string | null;
+    standardTier: StandardTierCode | null;
+    /** False for auto-seeded classes until an admin saves their coverage rules. */
+    rulesConfigured: boolean;
     copayType: PolicyCopayTypeValue;
-    /** Percentage (0..100) or fixed SAR amount, depending on `copayType`. */
     copayValue: string;
-    /** SAR cap for percentage policies, otherwise null. */
     maxPatientShare: string | null;
-    /** ISO date (YYYY-MM-DD) or null. */
-    expiryDate: string | null;
     isActive: boolean;
+    preApprovalConsultation: boolean;
+    preApprovalServices: boolean;
+    excludedClinicIds: string[];
+    patientCount: number;
     createdAt: string;
 }
 
 export interface GetPoliciesData {
     policies: PolicyRow[];
     providers: PolicyProviderOption[];
+    clinics: PolicyClinicOption[];
 }
 
+export interface PolicyMutationData {
+    policy: PolicyRow;
+    /** Rows of the tiers above a standard class (VIP / NW1 / ...) after the change, for the same payer. */
+    higherTiers: PolicyRow[];
+}
+
+/** Empty strings mean "not set". */
 export interface PolicyInput {
     providerId: string;
     nameEn: string;
-    /** `undefined` keeps the stored value on update, `null`/"" clears it. */
-    nameAr?: string | null;
+    nameAr: string;
     policyNumber: string;
+    networkName: string;
     copayType: PolicyCopayTypeValue;
-    copayValue: string | number;
-    maxPatientShare?: string | number | null;
-    /** YYYY-MM-DD, empty/null for "no expiry recorded". */
-    expiryDate?: string | null;
+    copayValue: string;
+    maxPatientShare: string;
     isActive: boolean;
+    preApprovalConsultation: boolean;
+    preApprovalServices: boolean;
+    excludedClinicIds: string[];
 }
-
-export interface CreatePolicyInput extends PolicyInput {
-    /** Optional client-generated UUID so the optimistic row keeps the same id. */
-    id?: string;
-}
-
-export interface UpdatePolicyInput extends PolicyInput {
-    policyId: string;
-}
-
-const UUID_PATTERN =
-    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const POLICY_NUMBER_PATTERN = /^[A-Z0-9][A-Z0-9._/-]{2,59}$/;
-const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
-
-const policyInclude = {
-    provider: {
-        select: {
-            id: true,
-            nameEn: true,
-            nameAr: true,
-            logoUrl: true,
-        },
-    },
-} satisfies Prisma.InsurancePolicyInclude;
-
-type PolicyWithProvider = Prisma.InsurancePolicyGetPayload<{
-    include: typeof policyInclude;
-}>;
-
-type PortalSession = Awaited<ReturnType<typeof requirePortalSession>>;
 
 /* ------------------------------------------------------------------ */
 /* helpers                                                             */
 /* ------------------------------------------------------------------ */
 
-function cleanText(value: unknown): string {
-    return typeof value === "string" ? value.trim() : "";
+const MAX_POLICIES = 1000;
+const STANDARD_TIERS: readonly StandardTierCode[] = ["VIP", "NW1", "NW2", "NW3"];
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const NUMBER_PATTERN = /^[A-Z0-9][A-Z0-9._/-]{2,59}$/;
+const NETWORK_PATTERN = /^[\p{L}\p{N}][\p{L}\p{M}\p{N}\s._-]{0,39}$/u;
+const DUPLICATE_MESSAGE = "This internal class code is already registered for this payer.";
+const DUPLICATE_NETWORK_MESSAGE =
+    "This NPHIES network code is already assigned to another class for this insurer. NPHIES eligibility responses return network codes such as NW2, so a duplicate makes rule matching ambiguous.";
+const RULES_REQUIRED_MESSAGE = "Set the co-pay rules before this class can be accepted at the center.";
+
+const policyInclude = {
+    excludedClinics: { select: { clinicId: true } },
+    _count: { select: { patients: true } },
+} satisfies Prisma.InsurancePolicyInclude;
+
+const providerStatusSelect = {
+    id: true,
+    isActive: true,
+    autoSuspendOnExpiry: true,
+    contractExpiryDate: true,
+} satisfies Prisma.InsuranceProviderSelect;
+
+type PolicyRecord = Prisma.InsurancePolicyGetPayload<{ include: typeof policyInclude }>;
+type Session = Awaited<ReturnType<typeof requirePortalSession>>;
+
+function text(value: unknown): string {
+    return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
 }
 
-function validUuid(value: string): boolean {
-    return UUID_PATTERN.test(value);
-}
-
-function invalid<T>(
-    error: string,
-    code = "INVALID_INPUT",
-): PolicyActionResult<T> {
+function fail<T>(error: string, code = "INVALID_INPUT"): PolicyActionResult<T> {
     return { success: false, error, code };
 }
 
-function unauthorized<T>(): PolicyActionResult<T> {
-    return invalid(
-        "Your session has expired. Sign in and try again.",
-        "UNAUTHORIZED",
-    );
+function notFound<T>(): PolicyActionResult<T> {
+    return fail("The requested record could not be found. Refresh and try again.", "RECORD_NOT_FOUND");
 }
 
-function recordNotFound<T>(): PolicyActionResult<T> {
-    return invalid(
-        "The requested record could not be found. Refresh and try again.",
-        "RECORD_NOT_FOUND",
-    );
-}
-
-function databaseError<T>(
-    action: string,
-    error: unknown,
-): PolicyActionResult<T> {
-    console.error(`[${action}]`, error);
-
-    if (error instanceof Prisma.PrismaClientKnownRequestError) {
-        switch (error.code) {
-            case "P2002":
-                return invalid(DUPLICATE_NUMBER_MESSAGE, "DUPLICATE_POLICY_NUMBER");
-            case "P2003":
-                return invalid(
-                    "This policy is linked to other records or a selected payer is no longer available.",
-                    "INVALID_RELATION",
-                );
-            case "P2025":
-                return recordNotFound();
-        }
-    }
-
-    return invalid(
-        "The operation could not be completed. Please try again.",
-        "DATABASE_ERROR",
-    );
-}
-
-async function authorize(): Promise<PortalSession | null> {
-    try {
-        return await requirePortalSession("admin");
-    } catch (error) {
-        console.error("[policies] Authorization failed", error);
-        return null;
-    }
-}
-
-function actorIdOf(session: PortalSession): string | null {
-    const id = (session as unknown as { userId?: string }).userId;
-
-    return typeof id === "string" && validUuid(id) ? id : null;
-}
-
-// MODIFIED: removed `getOrganizationClinicIds` (policies are organization-wide).
-
-/** Today's calendar date in Riyadh as YYYY-MM-DD (contracts expire on a calendar date). */
 function todayInRiyadh(): string {
     return new Intl.DateTimeFormat("en-CA", {
         timeZone: "Asia/Riyadh",
@@ -185,291 +139,146 @@ function todayInRiyadh(): string {
     }).format(new Date());
 }
 
-function isoDate(date: Date | null): string | null {
-    return date ? date.toISOString().slice(0, 10) : null;
-}
-
 function isExpiredDate(date: Date | null): boolean {
-    const iso = isoDate(date);
-
-    return iso !== null && iso < todayInRiyadh();
+    return date !== null && date.toISOString().slice(0, 10) < todayInRiyadh();
 }
 
-function parseDecimal(
-    value: unknown,
-    max: Prisma.Decimal.Value,
-): Prisma.Decimal | null {
-    const normalized = String(value ?? "").trim();
-
-    if (!/^\d{1,10}(?:\.\d{1,2})?$/.test(normalized)) return null;
-
-    try {
-        const decimal = new Prisma.Decimal(normalized);
-
-        if (!decimal.isFinite() || decimal.isNegative() || decimal.greaterThan(max)) {
-            return null;
-        }
-
-        return decimal.toDecimalPlaces(2);
-    } catch {
-        return null;
-    }
-}
-
-function parseDateOnly(
-    value: unknown,
-): { ok: true; date: Date | null } | { ok: false } {
-    const text = cleanText(value);
-
-    if (!text) return { ok: true, date: null };
-    if (!DATE_PATTERN.test(text)) return { ok: false };
-
-    const date = new Date(`${text}T00:00:00.000Z`);
-
-    if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== text) {
-        return { ok: false };
-    }
-
-    const year = date.getUTCFullYear();
-
-    if (year < 2000 || year > 2100) return { ok: false };
-
-    return { ok: true, date };
-}
-
-function mapPolicy(policy: PolicyWithProvider): PolicyRow {
-    return {
-        id: policy.id,
-        // MODIFIED: removed `clinicId: policy.clinicId`
-        providerId: policy.providerId,
-        providerNameEn: policy.provider.nameEn,
-        providerNameAr: policy.provider.nameAr,
-        providerLogoUrl: policy.provider.logoUrl,
-        nameEn: policy.nameEn,
-        nameAr: policy.nameAr,
-        policyNumber: policy.policyNumber,
-        copayType: policy.copayType,
-        copayValue: policy.copayValue.toString(),
-        maxPatientShare:
-            policy.maxPatientShare === null
-                ? null
-                : policy.maxPatientShare.toString(),
-        expiryDate: isoDate(policy.expiryDate),
-        isActive: policy.isActive,
-        createdAt: policy.createdAt.toISOString(),
-    };
-}
-
-type ParsedPolicyInput = {
-    providerId: string;
-    nameEn: string;
-    /** undefined = leave untouched (update only). */
-    nameAr: string | null | undefined;
-    policyNumber: string;
-    copayType: PolicyCopayType;
-    copayValue: Prisma.Decimal;
-    maxPatientShare: Prisma.Decimal | null;
-    expiryDate: Date | null;
+function isOperational(provider: {
     isActive: boolean;
-};
+    autoSuspendOnExpiry: boolean;
+    contractExpiryDate: Date | null;
+}): boolean {
+    return provider.isActive && !(provider.autoSuspendOnExpiry && isExpiredDate(provider.contractExpiryDate));
+}
 
-function parsePolicyInput(
-    input: PolicyInput,
-):
-    | { data: ParsedPolicyInput }
-    | { error: string; code: string } {
-    if (!input || typeof input !== "object") {
-        return { error: "Invalid request.", code: "INVALID_INPUT" };
-    }
+/** Tiers ranked above the given one in the standard network hierarchy (VIP > NW1 > NW2 > NW3). */
+function higherTierCodes(tier: string | null): StandardTierCode[] {
+    const index = STANDARD_TIERS.findIndex((code) => code === tier);
+    return index > 0 ? STANDARD_TIERS.slice(0, index) : [];
+}
 
-    const providerId = cleanText(input.providerId);
+/** Descending coverage hierarchy: VIP, NW1, NW2, NW3, then custom classes (deterministic by name, then id). */
+function sortPolicies(rows: PolicyRow[], providerOrder: Map<string, number>): PolicyRow[] {
+    const rank = (row: PolicyRow) => {
+        const index = row.standardTier ? STANDARD_TIERS.indexOf(row.standardTier) : -1;
+        return index === -1 ? STANDARD_TIERS.length : index;
+    };
 
-    if (!validUuid(providerId)) {
-        return { error: "Select a valid insurance payer.", code: "INVALID_PAYER" };
-    }
-
-    const nameEn = cleanText(input.nameEn).replace(/\s+/g, " ");
-
-    if (nameEn.length < 2 || nameEn.length > 120 || /[<>]/.test(nameEn)) {
-        return {
-            error: "Enter a valid plan / tier name (2–120 characters).",
-            code: "INVALID_NAME",
-        };
-    }
-
-    let nameAr: string | null | undefined;
-
-    if (input.nameAr === undefined) {
-        nameAr = undefined;
-    } else {
-        const text = cleanText(input.nameAr).replace(/\s+/g, " ");
-
-        if (text.length > 120 || /[<>]/.test(text)) {
-            return { error: "The Arabic plan name is invalid.", code: "INVALID_NAME_AR" };
-        }
-
-        nameAr = text.length > 0 ? text : null;
-    }
-
-    const policyNumber = cleanText(input.policyNumber).toUpperCase();
-
-    if (!policyNumber) {
-        return {
-            error: "The policy / contract number is required.",
-            code: "POLICY_NUMBER_REQUIRED",
-        };
-    }
-
-    if (!POLICY_NUMBER_PATTERN.test(policyNumber)) {
-        return {
-            error:
-                "Enter a valid policy / contract number (3–60 characters: letters, digits, . _ / -).",
-            code: "INVALID_POLICY_NUMBER",
-        };
-    }
-
-    if (input.copayType !== "PERCENTAGE" && input.copayType !== "FIXED_AMOUNT") {
-        return { error: "Select a valid co-pay type.", code: "INVALID_COPAY_TYPE" };
-    }
-
-    const copayType =
-        input.copayType === "PERCENTAGE"
-            ? PolicyCopayType.PERCENTAGE
-            : PolicyCopayType.FIXED_AMOUNT;
-
-    const copayValue = parseDecimal(
-        input.copayValue,
-        copayType === PolicyCopayType.PERCENTAGE ? 100 : MAX_MONEY,
+    return [...rows].sort(
+        (a, b) =>
+            (providerOrder.get(a.providerId) ?? Number.MAX_SAFE_INTEGER) - (providerOrder.get(b.providerId) ?? Number.MAX_SAFE_INTEGER) ||
+            rank(a) - rank(b) ||
+            a.nameEn.localeCompare(b.nameEn, "en") ||
+            a.id.localeCompare(b.id),
     );
+}
 
-    if (!copayValue) {
-        return {
-            error:
-                copayType === PolicyCopayType.PERCENTAGE
-                    ? "Co-pay percentage must be between 0 and 100."
-                    : "Enter a valid fixed co-pay amount in SAR.",
-            code: "INVALID_COPAY_VALUE",
-        };
-    }
+function parseAmount(value: unknown, max: number): Prisma.Decimal | null {
+    const normalized = text(value);
+    if (!/^\d{1,10}(?:\.\d{1,2})?$/.test(normalized)) return null;
+    const decimal = new Prisma.Decimal(normalized);
+    return decimal.greaterThan(max) ? null : decimal;
+}
 
-    let maxPatientShare: Prisma.Decimal | null = null;
-
-    if (copayType === PolicyCopayType.PERCENTAGE) {
-        const rawMax = String(input.maxPatientShare ?? "").trim();
-
-        if (rawMax.length > 0) {
-            maxPatientShare = parseDecimal(rawMax, MAX_MONEY);
-
-            if (!maxPatientShare || maxPatientShare.isZero()) {
-                return {
-                    error: "Maximum patient share must be a valid SAR amount greater than 0.",
-                    code: "INVALID_MAX_SHARE",
-                };
-            }
-        }
-    }
-
-    const expiry = parseDateOnly(input.expiryDate);
-
-    if (!expiry.ok) {
-        return { error: "Enter a valid contract expiry date.", code: "INVALID_EXPIRY" };
-    }
-
-    if (typeof input.isActive !== "boolean") {
-        return { error: "The requested status is invalid.", code: "INVALID_STATUS" };
-    }
-
-    if (input.isActive && isExpiredDate(expiry.date)) {
-        return {
-            error: "This contract has expired. Extend the expiry date before activating it.",
-            code: "POLICY_EXPIRED",
-        };
-    }
-
+function mapPolicy(record: PolicyRecord): PolicyRow {
     return {
-        data: {
-            providerId,
-            nameEn,
-            nameAr,
-            policyNumber,
-            copayType,
-            copayValue,
-            maxPatientShare,
-            expiryDate: expiry.date,
-            isActive: input.isActive,
-        },
+        id: record.id,
+        providerId: record.providerId,
+        nameEn: record.nameEn,
+        nameAr: record.nameAr,
+        policyNumber: record.policyNumber,
+        networkName: record.networkName,
+        standardTier: STANDARD_TIERS.find((code) => code === record.standardTier) ?? null,
+        rulesConfigured: record.rulesConfigured,
+        copayType: record.copayType,
+        copayValue: record.copayValue.toString(),
+        maxPatientShare: record.maxPatientShare?.toString() ?? null,
+        isActive: record.isActive,
+        preApprovalConsultation: record.preApprovalConsultation,
+        preApprovalServices: record.preApprovalServices,
+        excludedClinicIds: record.excludedClinics.map((item) => item.clinicId),
+        patientCount: record._count.patients,
+        createdAt: record.createdAt.toISOString(),
     };
 }
 
-// MODIFIED: signature no longer takes `clinicIds`; the payer is resolved by organization only.
-async function findProvider(organizationId: string, providerId: string) {
-    return prisma.insuranceProvider.findFirst({
-        where: {
-            id: providerId,
-            organizationId,
-        },
-        select: { id: true, isActive: true },
-    });
-}
-
-/** True when another policy of the same payer already uses this policy number. */
-async function policyNumberTaken(
-    organizationId: string,
-    providerId: string,
-    policyNumber: string,
-    excludeId?: string,
-): Promise<boolean> {
-    const found = await prisma.insurancePolicy.findFirst({
-        where: {
-            organizationId,
-            providerId,
-            policyNumber,
-            ...(excludeId ? { id: { not: excludeId } } : {}),
-        },
-        select: { id: true },
-    });
-
-    return found !== null;
-}
-
-/** Best-effort audit trail; a logging failure must never fail the user's action. */
-// MODIFIED: removed the `clinicId` argument — audit rows for policies are organization-level.
-async function writeAudit(
-    session: PortalSession,
-    args: {
-        actionType: AuditActionType;
-        recordId: string;
-        metadata: Prisma.InputJsonValue;
-    },
-): Promise<void> {
-    const userId = actorIdOf(session);
-
-    if (!userId) return;
+async function withAdmin<T>(
+    action: string,
+    task: (session: Session) => Promise<PolicyActionResult<T>>,
+): Promise<PolicyActionResult<T>> {
+    let session: Session;
 
     try {
-        let ipAddress: string | null = null;
-        let userAgent: string | null = null;
+        session = await requirePortalSession("admin");
+    } catch (error) {
+        console.error(`[${action}] Authorization failed`, error);
+        return fail("Your session has expired. Sign in and try again.", "UNAUTHORIZED");
+    }
 
-        try {
-            const requestHeaders = await headers();
+    try {
+        return await task(session);
+    } catch (error) {
+        console.error(`[${action}]`, error);
 
-            ipAddress =
-                requestHeaders.get("x-forwarded-for")?.split(",")[0]?.trim() ?? null;
-            userAgent = requestHeaders.get("user-agent");
-        } catch {
-            // headers() is unavailable outside a request scope — ignore.
+        if (error instanceof Prisma.PrismaClientKnownRequestError) {
+            if (error.code === "P2002") return fail(DUPLICATE_MESSAGE, "DUPLICATE_POLICY_NUMBER");
+            if (error.code === "P2003") return fail("A linked record is no longer available.", "INVALID_RELATION");
+            if (error.code === "P2025") return notFound();
         }
+
+        return fail("The operation could not be completed. Please try again.", "DATABASE_ERROR");
+    }
+}
+
+/**
+ * AuditLog is clinic-scoped by the tenant guard, so a clinic that belongs to the organization is resolved first.
+ * Prefers the clinic on the session; otherwise falls back to the organization's first (active) clinic.
+ */
+async function resolveAuditClinicId(session: Session): Promise<string | null> {
+    const { organizationId } = session;
+    const sessionClinicId = (session as unknown as { clinicId?: string | null }).clinicId;
+
+    if (typeof sessionClinicId === "string" && UUID_PATTERN.test(sessionClinicId)) {
+        const owned = await prisma.clinic.findFirst({
+            where: { id: sessionClinicId, organizationId },
+            select: { id: true },
+        });
+        if (owned) return owned.id;
+    }
+
+    const fallback = await prisma.clinic.findFirst({
+        where: { organizationId },
+        select: { id: true },
+        orderBy: [{ isActive: "desc" }, { id: "asc" }],
+    });
+
+    return fallback?.id ?? null;
+}
+
+/** Best-effort audit trail; a logging failure never fails (or falsely reports a failure of) the user's action. */
+async function writeAudit(
+    session: Session,
+    actionType: AuditActionType,
+    recordId: string,
+    metadata: Prisma.InputJsonValue,
+): Promise<void> {
+    try {
+        const userId = (session as unknown as { userId?: string }).userId;
+        if (!userId || !UUID_PATTERN.test(userId)) return;
+
+        const [requestHeaders, clinicId] = await Promise.all([headers(), resolveAuditClinicId(session)]);
 
         await prisma.auditLog.create({
             data: {
                 organizationId: session.organizationId,
+                ...(clinicId ? { clinicId } : {}),
                 userId,
-                actionType: args.actionType,
+                actionType,
                 targetTable: "insurance_policies",
-                recordId: args.recordId,
-                ipAddress,
-                userAgent,
-                metadata: args.metadata,
+                recordId,
+                ipAddress: requestHeaders.get("x-forwarded-for")?.split(",")[0]?.trim() ?? null,
+                userAgent: requestHeaders.get("user-agent"),
+                metadata,
             },
         });
     } catch (error) {
@@ -477,366 +286,384 @@ async function writeAudit(
     }
 }
 
+function parseInput(input: PolicyInput) {
+    const invalid = (error: string, code: string) => ({ ok: false as const, error, code });
+
+    if (!input || typeof input !== "object") return invalid("Invalid request.", "INVALID_INPUT");
+
+    const providerId = text(input.providerId);
+    if (!UUID_PATTERN.test(providerId)) return invalid("Select a valid insurance payer.", "INVALID_PAYER");
+
+    const nameEn = text(input.nameEn);
+    const nameAr = text(input.nameAr);
+    if (nameEn.length < 2 || nameEn.length > 120 || nameAr.length > 120 || /[<>]/.test(nameEn + nameAr)) {
+        return invalid("Enter a valid class name (2–120 characters).", "INVALID_NAME");
+    }
+
+    const policyNumber = text(input.policyNumber).toUpperCase();
+    if (policyNumber && !NUMBER_PATTERN.test(policyNumber)) {
+        return invalid("Enter a valid internal class code.", "INVALID_POLICY_NUMBER");
+    }
+
+    const networkName = text(input.networkName).toUpperCase();
+    if (!networkName) return invalid("Enter the NPHIES network code.", "NETWORK_REQUIRED");
+    if (!NETWORK_PATTERN.test(networkName)) return invalid("Enter a valid NPHIES network code.", "INVALID_NETWORK");
+
+    if (input.copayType !== "PERCENTAGE" && input.copayType !== "FIXED_AMOUNT") {
+        return invalid("Select a valid co-pay type.", "INVALID_COPAY_TYPE");
+    }
+    const isPercentage = input.copayType === "PERCENTAGE";
+    const copayValue = parseAmount(input.copayValue, isPercentage ? 100 : 9999999999.99);
+    if (!copayValue) return invalid("Enter a valid co-pay value.", "INVALID_COPAY_VALUE");
+
+    let maxPatientShare: Prisma.Decimal | null = null;
+    if (isPercentage && text(input.maxPatientShare)) {
+        maxPatientShare = parseAmount(input.maxPatientShare, 9999999999.99);
+        if (!maxPatientShare || maxPatientShare.isZero()) {
+            return invalid("The maximum patient share must be greater than 0.", "INVALID_MAX_SHARE");
+        }
+    }
+
+    const { isActive, preApprovalConsultation, preApprovalServices, excludedClinicIds } = input;
+    if ([isActive, preApprovalConsultation, preApprovalServices].some((value) => typeof value !== "boolean")) {
+        return invalid("The request is invalid.", "INVALID_INPUT");
+    }
+
+    if (
+        !Array.isArray(excludedClinicIds) ||
+        excludedClinicIds.length > 200 ||
+        excludedClinicIds.some((id) => typeof id !== "string" || !UUID_PATTERN.test(id))
+    ) {
+        return invalid("The clinic exceptions are invalid.", "INVALID_CLINIC");
+    }
+
+    return {
+        ok: true as const,
+        providerId,
+        clinicIds: Array.from(new Set(excludedClinicIds)),
+        fields: {
+            nameEn,
+            nameAr: nameAr || null,
+            policyNumber: policyNumber || null,
+            networkName,
+            copayType: isPercentage ? PolicyCopayType.PERCENTAGE : PolicyCopayType.FIXED_AMOUNT,
+            copayValue,
+            maxPatientShare,
+            isActive,
+            preApprovalConsultation,
+            preApprovalServices,
+        },
+    };
+}
+
+/** Duplicate internal class code, duplicate NPHIES network code within the payer, or a clinic of another tenant. */
+async function findProblem(
+    organizationId: string,
+    providerId: string,
+    policyNumber: string | null,
+    networkName: string,
+    clinicIds: string[],
+    excludeId?: string,
+): Promise<{ error: string; code: string } | null> {
+    const notSelf = excludeId ? { id: { not: excludeId } } : {};
+    const [duplicate, duplicateNetwork, clinicCount] = await Promise.all([
+        policyNumber
+            ? prisma.insurancePolicy.findFirst({
+                where: { organizationId, providerId, policyNumber, ...notSelf },
+                select: { id: true },
+            })
+            : Promise.resolve(null),
+        // Case-insensitive on the trimmed code, scoped to this payer inside this organization.
+        prisma.insurancePolicy.findFirst({
+            where: { organizationId, providerId, networkName: { equals: networkName.trim(), mode: "insensitive" }, ...notSelf },
+            select: { id: true },
+        }),
+        clinicIds.length
+            ? prisma.clinic.count({ where: { organizationId, id: { in: clinicIds } } })
+            : Promise.resolve(0),
+    ]);
+
+    if (duplicate) return { error: DUPLICATE_MESSAGE, code: "DUPLICATE_POLICY_NUMBER" };
+    if (duplicateNetwork) return { error: DUPLICATE_NETWORK_MESSAGE, code: "DUPLICATE_NETWORK_CODE" };
+    if (clinicCount !== clinicIds.length) {
+        return { error: "A selected clinic was not found.", code: "INVALID_CLINIC" };
+    }
+    return null;
+}
+
+type Tx = Omit<typeof prisma, "$connect" | "$disconnect" | "$on" | "$transaction" | "$use" | "$extends">;
+
+async function enableHigherTiers(
+    tx: Tx,
+    organizationId: string,
+    providerId: string,
+    tier: string | null,
+): Promise<PolicyRecord[]> {
+    const higher = higherTierCodes(tier);
+    if (higher.length === 0) return [];
+
+    await tx.insurancePolicy.updateMany({
+        // Tiers whose co-pay rules were never configured stay off: they cannot be accepted without a known co-pay.
+        where: { organizationId, providerId, standardTier: { in: higher }, isActive: false, rulesConfigured: true },
+        data: { isActive: true },
+    });
+
+    return tx.insurancePolicy.findMany({
+        where: { organizationId, providerId, standardTier: { in: higher } },
+        include: policyInclude,
+    });
+}
+
 /* ------------------------------------------------------------------ */
-/* read                                                                */
+/* actions                                                             */
 /* ------------------------------------------------------------------ */
 
-export async function getPoliciesAction(): Promise<
-    PolicyActionResult<GetPoliciesData>
-> {
-    const session = await authorize();
-
-    if (!session) return unauthorized();
-
-    try {
-        // MODIFIED: no clinic lookup / `clinicId: { in }` filters — organization scope only.
-        const [providers, policies] = await Promise.all([
+export async function getPoliciesAction(): Promise<PolicyActionResult<GetPoliciesData>> {
+    return withAdmin("getPoliciesAction", async ({ organizationId }) => {
+        const [providers, policies, clinics] = await Promise.all([
             prisma.insuranceProvider.findMany({
-                where: {
-                    organizationId: session.organizationId,
-                },
-                select: {
-                    id: true,
-                    nameEn: true,
-                    nameAr: true,
-                    logoUrl: true,
-                    isActive: true,
-                },
+                where: { organizationId, OR: [{ isActive: true }, { policies: { some: {} } }] },
+                select: { ...providerStatusSelect, nameEn: true, nameAr: true, nphiesPayerId: true, providerCode: true },
                 orderBy: [{ isActive: "desc" }, { nameEn: "asc" }],
             }),
             prisma.insurancePolicy.findMany({
-                where: {
-                    organizationId: session.organizationId,
-                },
+                where: { organizationId },
                 include: policyInclude,
                 orderBy: [{ createdAt: "desc" }, { id: "asc" }],
                 take: MAX_POLICIES,
             }),
+            prisma.clinic.findMany({
+                where: { organizationId },
+                select: { id: true, nameEn: true, nameAr: true, isActive: true },
+                orderBy: { nameEn: "asc" },
+            }),
         ]);
+
+        const providerOrder = new Map(providers.map((provider, index) => [provider.id, index]));
 
         return {
             success: true,
             data: {
-                policies: policies.map(mapPolicy),
-                providers,
+                policies: sortPolicies(policies.map(mapPolicy), providerOrder),
+                clinics,
+                providers: providers.map((provider) => ({
+                    id: provider.id,
+                    nameEn: provider.nameEn,
+                    nameAr: provider.nameAr,
+                    nphiesPayerId: provider.nphiesPayerId,
+                    providerCode: provider.providerCode,
+                    contractExpiryDate: provider.contractExpiryDate?.toISOString().slice(0, 10) ?? null,
+                    isOperational: isOperational(provider),
+                })),
             },
         };
-    } catch (error) {
-        console.error("[getPoliciesAction]", error);
-
-        return invalid(
-            "Unable to load policies. Please refresh the page and try again.",
-            "FETCH_POLICIES_FAILED",
-        );
-    }
+    });
 }
-
-/* ------------------------------------------------------------------ */
-/* create (also used by the "Duplicate" workflow)                      */
-/* ------------------------------------------------------------------ */
 
 export async function createPolicyAction(
-    input: CreatePolicyInput,
-): Promise<PolicyActionResult<{ policy: PolicyRow }>> {
-    const session = await authorize();
+    input: PolicyInput & { id: string },
+): Promise<PolicyActionResult<PolicyMutationData>> {
+    return withAdmin("createPolicyAction", async (session) => {
+        const { organizationId } = session;
+        if (!UUID_PATTERN.test(text(input?.id))) return fail("The class identifier is invalid.", "INVALID_ID");
 
-    if (!session) return unauthorized();
+        const parsed = parseInput(input);
+        if (!parsed.ok) return fail(parsed.error, parsed.code);
 
-    const parsed = parsePolicyInput(input);
+        const provider = await prisma.insuranceProvider.findFirst({
+            where: { id: parsed.providerId, organizationId },
+            select: providerStatusSelect,
+        });
+        if (!provider) return fail("The selected payer was not found.", "PAYER_NOT_FOUND");
+        if (parsed.fields.isActive && !isOperational(provider)) {
+            return fail("Activate the payer's contract before activating this class.", "PAYER_INACTIVE");
+        }
 
-    if (!("data" in parsed)) return invalid(parsed.error, parsed.code);
-
-    const requestedId = cleanText(input.id);
-
-    if (requestedId && !validUuid(requestedId)) {
-        return invalid("The policy identifier is invalid.", "INVALID_ID");
-    }
-
-    const data = parsed.data;
-
-    try {
-        const provider = await findProvider(
-            session.organizationId,
-            data.providerId,
+        const problem = await findProblem(
+            organizationId,
+            provider.id,
+            parsed.fields.policyNumber,
+            parsed.fields.networkName,
+            parsed.clinicIds,
         );
+        if (problem) return fail(problem.error, problem.code);
 
-        if (!provider) {
-            return invalid(
-                "The selected payer was not found in your organization.",
-                "PAYER_NOT_FOUND",
-            );
-        }
-
-        if (!provider.isActive) {
-            return invalid("The selected payer is inactive.", "PAYER_INACTIVE");
-        }
-
-        if (
-            await policyNumberTaken(
-                session.organizationId,
-                provider.id,
-                data.policyNumber,
-            )
-        ) {
-            return invalid(DUPLICATE_NUMBER_MESSAGE, "DUPLICATE_POLICY_NUMBER");
-        }
-
+        // Custom classes never join the standard tier hierarchy (standardTier stays null).
         const created = await prisma.insurancePolicy.create({
             data: {
-                ...(requestedId ? { id: requestedId } : {}),
-                organizationId: session.organizationId,
-                // MODIFIED: removed `clinicId: provider.clinicId`
+                ...parsed.fields,
+                id: input.id,
+                organizationId,
                 providerId: provider.id,
-                nameEn: data.nameEn,
-                nameAr: data.nameAr ?? null,
-                policyNumber: data.policyNumber,
-                copayType: data.copayType,
-                copayValue: data.copayValue,
-                maxPatientShare: data.maxPatientShare,
-                expiryDate: data.expiryDate,
-                isActive: data.isActive,
+                standardTier: null,
+                rulesConfigured: true,
+                excludedClinics: { create: parsed.clinicIds.map((clinicId) => ({ clinicId })) },
             },
             include: policyInclude,
         });
-
-        void writeAudit(session, {
-            actionType: AuditActionType.CREATE,
-            recordId: created.id,
-            metadata: {
-                policyNumber: created.policyNumber,
-                providerId: created.providerId,
-                copayType: created.copayType,
-                isActive: created.isActive,
-            },
+        await writeAudit(session, AuditActionType.CREATE, created.id, {
+            policyNumber: created.policyNumber,
+            networkName: created.networkName,
+            providerId: created.providerId,
+            excludedClinicIds: parsed.clinicIds,
         });
 
-        return { success: true, data: { policy: mapPolicy(created) } };
-    } catch (error) {
-        return databaseError("createPolicyAction", error);
-    }
+        return { success: true, data: { policy: mapPolicy(created), higherTiers: [] } };
+    });
 }
 
-/* ------------------------------------------------------------------ */
-/* update                                                              */
-/* ------------------------------------------------------------------ */
-
+/** A class never moves between payers; the stored payer is kept. */
 export async function updatePolicyAction(
-    input: UpdatePolicyInput,
-): Promise<PolicyActionResult<{ policy: PolicyRow }>> {
-    const session = await authorize();
+    input: PolicyInput & { policyId: string },
+): Promise<PolicyActionResult<PolicyMutationData>> {
+    return withAdmin("updatePolicyAction", async (session) => {
+        const { organizationId } = session;
+        const policyId = text(input?.policyId);
+        if (!UUID_PATTERN.test(policyId)) return fail("The selected class is invalid.", "INVALID_POLICY");
 
-    if (!session) return unauthorized();
+        const parsed = parseInput(input);
+        if (!parsed.ok) return fail(parsed.error, parsed.code);
 
-    const policyId = cleanText(input?.policyId);
-
-    if (!validUuid(policyId)) {
-        return invalid("The selected policy is invalid.", "INVALID_POLICY");
-    }
-
-    const parsed = parsePolicyInput(input);
-
-    if (!("data" in parsed)) return invalid(parsed.error, parsed.code);
-
-    const data = parsed.data;
-
-    try {
-        // MODIFIED: organization-only scope (no clinic ids).
         const existing = await prisma.insurancePolicy.findFirst({
-            where: {
-                id: policyId,
-                organizationId: session.organizationId,
+            where: { id: policyId, organizationId },
+            select: {
+                id: true,
+                providerId: true,
+                isActive: true,
+                standardTier: true,
+                provider: { select: providerStatusSelect },
             },
-            select: { id: true, providerId: true },
         });
+        if (!existing) return notFound();
+        if (parsed.fields.isActive && !existing.isActive && !isOperational(existing.provider)) {
+            return fail("Activate the payer's contract before activating this class.", "PAYER_INACTIVE");
+        }
 
-        if (!existing) return recordNotFound();
-
-        const provider = await findProvider(
-            session.organizationId,
-            data.providerId,
+        const problem = await findProblem(
+            organizationId,
+            existing.providerId,
+            parsed.fields.policyNumber,
+            parsed.fields.networkName,
+            parsed.clinicIds,
+            existing.id,
         );
+        if (problem) return fail(problem.error, problem.code);
 
-        if (!provider) {
-            return invalid(
-                "The selected payer was not found in your organization.",
-                "PAYER_NOT_FOUND",
-            );
-        }
+        const { updated, higher } = await prisma.$transaction(async (tx) => {
+            const row = await tx.insurancePolicy.update({
+                where: { id: existing.id, organizationId },
+                data: {
+                    ...parsed.fields,
+                    rulesConfigured: true,
+                    excludedClinics: { deleteMany: {}, create: parsed.clinicIds.map((clinicId) => ({ clinicId })) },
+                },
+                include: policyInclude,
+            });
+            const above =
+                row.isActive && isOperational(existing.provider)
+                    ? await enableHigherTiers(tx, organizationId, existing.providerId, existing.standardTier)
+                    : [];
 
-        if (!provider.isActive && provider.id !== existing.providerId) {
-            return invalid("The selected payer is inactive.", "PAYER_INACTIVE");
-        }
-
-        if (
-            await policyNumberTaken(
-                session.organizationId,
-                provider.id,
-                data.policyNumber,
-                existing.id,
-            )
-        ) {
-            return invalid(DUPLICATE_NUMBER_MESSAGE, "DUPLICATE_POLICY_NUMBER");
-        }
-
-        const updated = await prisma.insurancePolicy.update({
-            where: {
-                id: existing.id,
-                organizationId: session.organizationId,
-            },
-            data: {
-                // MODIFIED: removed `clinicId: provider.clinicId`
-                providerId: provider.id,
-                nameEn: data.nameEn,
-                ...(data.nameAr !== undefined ? { nameAr: data.nameAr } : {}),
-                policyNumber: data.policyNumber,
-                copayType: data.copayType,
-                copayValue: data.copayValue,
-                maxPatientShare: data.maxPatientShare,
-                expiryDate: data.expiryDate,
-                isActive: data.isActive,
-            },
-            include: policyInclude,
+            return { updated: row, higher: above };
+        });
+        await writeAudit(session, AuditActionType.UPDATE, updated.id, {
+            policyNumber: updated.policyNumber,
+            networkName: updated.networkName,
+            copayType: updated.copayType,
+            isActive: updated.isActive,
+            excludedClinicIds: parsed.clinicIds,
+            higherTiers: higher.map((item) => item.id),
         });
 
-        void writeAudit(session, {
-            actionType: AuditActionType.UPDATE,
-            recordId: updated.id,
-            metadata: {
-                policyNumber: updated.policyNumber,
-                providerId: updated.providerId,
-                copayType: updated.copayType,
-                isActive: updated.isActive,
-            },
-        });
-
-        return { success: true, data: { policy: mapPolicy(updated) } };
-    } catch (error) {
-        return databaseError("updatePolicyAction", error);
-    }
+        return { success: true, data: { policy: mapPolicy(updated), higherTiers: higher.map(mapPolicy) } };
+    });
 }
 
-/* ------------------------------------------------------------------ */
-/* toggle status                                                       */
-/* ------------------------------------------------------------------ */
-
+/** Turning a standard tier ON also turns ON the tiers above it for the same payer and organization. */
 export async function setPolicyActiveStatusAction(
     policyId: string,
     isActive: boolean,
-): Promise<PolicyActionResult<{ policy: PolicyRow }>> {
-    const session = await authorize();
+): Promise<PolicyActionResult<PolicyMutationData>> {
+    return withAdmin("setPolicyActiveStatusAction", async (session) => {
+        const { organizationId } = session;
+        const id = text(policyId);
+        if (!UUID_PATTERN.test(id)) return fail("The selected class is invalid.", "INVALID_POLICY");
+        if (typeof isActive !== "boolean") return fail("The requested status is invalid.", "INVALID_STATUS");
 
-    if (!session) return unauthorized();
-
-    const id = cleanText(policyId);
-
-    if (!validUuid(id)) {
-        return invalid("The selected policy is invalid.", "INVALID_POLICY");
-    }
-
-    if (typeof isActive !== "boolean") {
-        return invalid("The requested status is invalid.", "INVALID_STATUS");
-    }
-
-    try {
-        // MODIFIED: organization-only scope (no clinic ids).
         const existing = await prisma.insurancePolicy.findFirst({
-            where: {
-                id,
-                organizationId: session.organizationId,
+            where: { id, organizationId },
+            select: {
+                id: true,
+                providerId: true,
+                standardTier: true,
+                rulesConfigured: true,
+                provider: { select: providerStatusSelect },
             },
-            select: { id: true, expiryDate: true },
         });
-
-        if (!existing) return recordNotFound();
-
-        if (isActive && isExpiredDate(existing.expiryDate)) {
-            return invalid(
-                "This contract has expired. Extend the expiry date before activating it.",
-                "POLICY_EXPIRED",
-            );
+        if (!existing) return notFound();
+        if (isActive && !isOperational(existing.provider)) {
+            return fail("Activate the payer's contract before activating this class.", "PAYER_INACTIVE");
         }
+        // Gate: a class without configured co-pay rules cannot be switched on directly (reception would book without a known co-pay).
+        if (isActive && !existing.rulesConfigured) return fail(RULES_REQUIRED_MESSAGE, "RULES_NOT_CONFIGURED");
 
-        const updated = await prisma.insurancePolicy.update({
-            where: {
-                id: existing.id,
-                organizationId: session.organizationId,
-            },
-            data: { isActive },
-            include: policyInclude,
+        const { updated, higher } = await prisma.$transaction(async (tx) => {
+            const row = await tx.insurancePolicy.update({
+                where: { id: existing.id, organizationId },
+                data: { isActive },
+                include: policyInclude,
+            });
+            const above = isActive
+                ? await enableHigherTiers(tx, organizationId, existing.providerId, existing.standardTier)
+                : [];
+
+            return { updated: row, higher: above };
+        });
+        await writeAudit(session, AuditActionType.UPDATE, updated.id, {
+            change: "status",
+            isActive,
+            higherTiers: higher.map((item) => item.id),
         });
 
-        void writeAudit(session, {
-            actionType: AuditActionType.UPDATE,
-            recordId: updated.id,
-            metadata: {
-                policyNumber: updated.policyNumber,
-                change: "status",
-                isActive: updated.isActive,
-            },
-        });
-
-        return { success: true, data: { policy: mapPolicy(updated) } };
-    } catch (error) {
-        return databaseError("setPolicyActiveStatusAction", error);
-    }
+        return { success: true, data: { policy: mapPolicy(updated), higherTiers: higher.map(mapPolicy) } };
+    });
 }
 
-/* ------------------------------------------------------------------ */
-/* delete                                                              */
-/* ------------------------------------------------------------------ */
+export async function deletePolicyAction(policyId: string): Promise<PolicyActionResult<{ id: string }>> {
+    return withAdmin("deletePolicyAction", async (session) => {
+        const { organizationId } = session;
+        const id = text(policyId);
+        if (!UUID_PATTERN.test(id)) return fail("The selected class is invalid.", "INVALID_POLICY");
 
-export async function deletePolicyAction(
-    policyId: string,
-): Promise<PolicyActionResult<{ id: string }>> {
-    const session = await authorize();
-
-    if (!session) return unauthorized();
-
-    const id = cleanText(policyId);
-
-    if (!validUuid(id)) {
-        return invalid("The selected policy is invalid.", "INVALID_POLICY");
-    }
-
-    try {
-        // FIX: linked patients are counted through the relation `_count`
-        // (no direct Patient query, so the clinicId tenant guard is not triggered).
+        // Linked records are counted through `_count` (no direct Patient query).
         const existing = await prisma.insurancePolicy.findFirst({
-            where: {
-                id,
-                organizationId: session.organizationId,
-            },
+            where: { id, organizationId },
             select: {
                 id: true,
                 policyNumber: true,
-                _count: { select: { patients: true } },
+                networkName: true,
+                standardTier: true,
+                _count: { select: { patients: true, servicePrices: true } },
             },
         });
-
-        if (!existing) return recordNotFound();
-
+        if (!existing) return notFound();
+        if (existing.standardTier !== null) {
+            return fail("Standard classes cannot be deleted. Turn them off instead.", "STANDARD_CLASS");
+        }
         if (existing._count.patients > 0) {
-            return invalid(
-                "This policy is assigned to patients. Deactivate it instead of deleting it.",
-                "POLICY_IN_USE",
-            );
+            return fail("This class is assigned to patients. Deactivate it instead.", "POLICY_IN_USE");
+        }
+        // Contract prices cascade on delete, so they must be removed deliberately first.
+        if (existing._count.servicePrices > 0) {
+            return fail("This class has contract prices. Remove them or deactivate the class.", "POLICY_HAS_PRICES");
         }
 
-        await prisma.insurancePolicy.delete({
-            where: {
-                id: existing.id,
-                organizationId: session.organizationId,
-            },
-        });
-
-        void writeAudit(session, {
-            actionType: AuditActionType.DELETE,
-            recordId: existing.id,
-            metadata: { policyNumber: existing.policyNumber },
+        await prisma.insurancePolicy.delete({ where: { id: existing.id, organizationId } });
+        await writeAudit(session, AuditActionType.DELETE, existing.id, {
+            policyNumber: existing.policyNumber,
+            networkName: existing.networkName,
         });
 
         return { success: true, data: { id: existing.id } };
-    } catch (error) {
-        return databaseError("deletePolicyAction", error);
-    }
+    });
 }
