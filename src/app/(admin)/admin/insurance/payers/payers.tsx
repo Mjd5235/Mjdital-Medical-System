@@ -25,7 +25,7 @@ const STANDARD_CLASS_COUNT = 4;
 
 const en = {
     root: "Insurance & Contracts",
-    title: "Approved Insurance Companies",
+    title: "Insurance Providers",
     subtitle: "Activate contracted providers and connect them to NPHIES",
     search: "Search insurance companies...",
     all: "All", contracted: "Contracted", inactive: "Inactive", active: "Active", suspended: "Suspended",
@@ -108,7 +108,7 @@ type Messages = typeof en;
 
 const ar: Messages = {
     root: "إدارة التأمين والعقود",
-    title: "شركات التأمين المعتمدة",
+    title: "شركات التأمين",
     subtitle: "فعّل الشركات المتعاقدة واربطها بمنصة نفيس",
     search: "ابحث عن شركة تأمين...",
     all: "الكل", contracted: "المتعاقدة", inactive: "غير النشطة", active: "نشطة", suspended: "موقوفة",

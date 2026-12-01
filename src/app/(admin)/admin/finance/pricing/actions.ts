@@ -247,7 +247,7 @@ function mapPrice(price: PriceRecord): PricingContractPrice {
         providerNameAr: price.policy.provider.nameAr,
         policyNameEn: price.policy.nameEn,
         policyNameAr: price.policy.nameAr,
-        policyNumber: price.policy.policyNumber,
+        policyNumber: price.policy.policyNumber ?? "",
         priceExVat: price.priceExVat.toFixed(2),
         vatRate: price.vatRate.toFixed(2),
         vatCategory: price.vatCategory,
@@ -480,7 +480,7 @@ export async function getPricingDataAction(): Promise<PricingActionResult<Pricin
                     providerNameAr: policy.provider.nameAr,
                     nameEn: policy.nameEn,
                     nameAr: policy.nameAr,
-                    policyNumber: policy.policyNumber,
+                    policyNumber: policy.policyNumber ?? "",
                     expiryDate: policy.expiryDate
                         ? policy.expiryDate.toISOString().slice(0, 10)
                         : null,

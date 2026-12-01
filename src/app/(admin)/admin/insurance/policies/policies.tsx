@@ -28,8 +28,8 @@ const TIER_ORDER: readonly StandardTierCode[] = ["VIP", "NW1", "NW2", "NW3"];
 /* ------------------------------------------------------------------ */
 
 const en = {
-    companies: "Insurance Companies",
-    manage: "Manage Classes",
+    companies: "Insurance & Contracts",
+    manage: "Contract Tiers & Co-payments",
     title: "Insurance Classes",
     allPayers: "All Payers",
     allStatuses: "All Statuses",
@@ -143,8 +143,8 @@ const en = {
 type Messages = typeof en;
 
 const ar: Messages = {
-    companies: "شركات التأمين",
-    manage: "إدارة الفئات",
+    companies: "إدارة التأمين والعقود",
+    manage: "فئات العقود ونسب التحمل",
     title: "فئات التأمين",
     allPayers: "جميع شركات التأمين",
     allStatuses: "جميع الحالات",
@@ -1168,9 +1168,8 @@ function PoliciesView({ initialLocale }: { initialLocale: Locale }) {
                     <div className="mx-auto max-w-[1800px] space-y-5 p-4 sm:p-6 xl:p-8">
                         <nav className="flex flex-wrap items-center gap-2 text-sm text-slate-500">
                             <Link href={PAYERS_HREF} className="transition-colors duration-150 hover:text-teal-500">{t.companies}</Link>
-                            <NextIcon className="h-4 w-4" />
-                            {selected && (<><span>{nameOf(selected)}</span><NextIcon className="h-4 w-4" /></>)}
-                            <span className="font-semibold text-slate-900 dark:text-white">{t.manage}</span>
+                            /
+                            <span className="text-teal-600 dark:text-teal-400">{t.manage}</span>
                             {selected && (
                                 <Link href={POLICIES_HREF} className="ms-3 text-teal-600 transition-colors duration-150 hover:text-teal-500 dark:text-teal-300">{t.allPayers}</Link>
                             )}

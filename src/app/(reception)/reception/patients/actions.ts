@@ -1157,7 +1157,7 @@ export async function getPatientFormOptionsAction(): Promise<PatientsActionResul
                 id: policy.id,
                 nameEn: policy.nameEn,
                 nameAr: policy.nameAr,
-                policyNumber: policy.policyNumber,
+                policyNumber: policy.policyNumber ?? "",
                 expired: policy.expiryDate !== null && ymd(policy.expiryDate) < today,
                 expiryDate: policy.expiryDate ? ymd(policy.expiryDate) : null,
                 copayType: policy.copayType,
@@ -1605,7 +1605,7 @@ interface ResolvedInsurance {
     policy: {
         id: string;
         nameEn: string;
-        policyNumber: string;
+        policyNumber: string | null;
         copayType: PolicyCopayType;
         copayValue: Prisma.Decimal;
         maxPatientShare: Prisma.Decimal | null;
