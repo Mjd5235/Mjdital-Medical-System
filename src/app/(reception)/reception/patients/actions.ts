@@ -2,14 +2,29 @@
 // app/(reception)/reception/patients/actions.ts
 // Reception Portal — Patients Directory & NPHIES Profiles: server actions & queries.
 //
-// Schema: NO CHANGES required.
-//  - NPHIES status is derived (never stored) from the latest ELIGIBILITY row in
-//    `nphies_transactions` (+ policy expiry fallback), so it is always consistent with the audit log.
+// Schema: adds the eligibility snapshot on `Patient` (eligibilityStatus, eligibilityCheckedAt,
+//   eligibilityReference, eligibilityNetworkCode, eligibilityBenefitEnd) — run
+//   `npx prisma migrate dev --name patient_eligibility_snapshot`.
+//  - The directory's NPHIES badge is still derived from the latest ELIGIBILITY row in
+//    `nphies_transactions` (+ policy expiry fallback), so it stays consistent with the audit log.
 //  - Nationality is derived from the identity type (NATIONAL_ID => Saudi, 0% VAT medical exemption;
 //    IQAMA => resident, 15% VAT). The VAT rate itself is decided on the server only.
 //  - `Patient.clinicId` is required by the schema; new patients are registered under the session's
 //    active clinic (when it belongs to the tenant) or else the organization's oldest active clinic
 //    (patients are organization-wide in practice).
+//
+// NPHIES discovery eligibility (National ID / Iqama ONLY):
+//  - `checkDraftEligibilityAction` / `verifyPatientNphiesAction` send a
+//    CoverageEligibilityRequest with purpose ["discovery"] (no insurer) through `nphies.checkEligibility`
+//    (NPHIES_MODE = simulation | production selects the adapter; the FHIR payload is identical).
+//  - The returned payer (nphiesPayerId / name) and `coverage.network` are cross-checked against the
+//    organization's own configuration (InsuranceProvider contract + InsurancePolicy class), ALWAYS
+//    scoped by organizationId:
+//      Case A  COVERED       payer active & not lapsed AND the network class active
+//      Case B  NOT_COVERED   active in NPHIES but payer/class not contracted / inactive / expired
+//      Case C  NO_INSURANCE  no active coverage in NPHIES
+//  - The decision is computed on the server only (never trusted from the client). On save the
+//    snapshot is persisted on the patient so Appointments & Billing can use it immediately.
 //
 // Tenant guard:
 //  - The Prisma tenant guard (`assertTenantFilter`) requires `clinicId` in the `where` of EVERY
@@ -26,7 +41,7 @@
 //  - requirePortalSession("reception") + getSession(); every query is scoped by organizationId
 //    AND clinicId IN (tenant clinics).
 //  - NPHIES calls go exclusively through `nphies.checkEligibility` from "@/lib/nphies"
-//    (NPHIES_MODE selects SIMULATOR / PRODUCTION and the service persists the audit row).
+//    (the service persists the audit row).
 // ============================================================================
 "use server";
 
@@ -38,6 +53,7 @@ import type {
     IdentityType,
     NphiesTransactionStatus,
     NphiesTransactionType,
+    PatientEligibilityStatus,
     PolicyCopayType,
     ZatcaInvoiceType,
     ZatcaResponseStatus,
@@ -55,6 +71,7 @@ import {
     type NphiesServiceResponse,
     type PortalIdentityType,
     type PortalPatient,
+    type SiteEligibility,
 } from "@/lib/nphies";
 
 /* -------------------------------------------------------------------------- */
@@ -115,11 +132,53 @@ export type PatientSortDir = (typeof SORT_DIRS)[number];
 export type PatientResidency = "SAUDI" | "RESIDENT";
 export type EligibilityState = "ELIGIBLE" | "PENDING" | "EXPIRED" | "ERROR";
 
+/**
+ * Result of cross-checking the NPHIES answer with the center's configuration:
+ *  - COVERED       (Case A) eligible & covered by the center
+ *  - NOT_COVERED   (Case B) active in NPHIES, but the payer / class is not contracted with the center
+ *  - NO_INSURANCE  (Case C) no active insurance found in NPHIES
+ *  - PENDING / ERROR: the NPHIES check did not finish / failed
+ */
+export type CoverageDecision = "COVERED" | "NOT_COVERED" | "NO_INSURANCE" | "PENDING" | "ERROR";
+
+export type CoverageGapReason =
+    | "PAYER_NOT_CONFIGURED"
+    | "PAYER_INACTIVE"
+    | "PAYER_CONTRACT_EXPIRED"
+    | "CLASS_NOT_CONFIGURED"
+    | "CLASS_INACTIVE"
+    | "SITE_NOT_ELIGIBLE";
+
 export interface PatientCopay {
     kind: "PERCENT" | "FIXED";
     value: number;
     /** Maximum patient share per consultation (SAR), when defined. */
     cap: number | null;
+}
+
+export interface ExcludedClinicInfo {
+    id: string;
+    nameEn: string;
+    nameAr: string;
+}
+
+export interface OrgCoverageMatch {
+    decision: CoverageDecision;
+    reason: CoverageGapReason | null;
+    /** The center's payer record (`InsuranceProvider.id`), when the NPHIES payer exists for this organization. */
+    payerId: string | null;
+    payerNameEn: string | null;
+    payerNameAr: string | null;
+    /** The center's class record (`InsurancePolicy.id`), when the returned network matches a class. */
+    policyId: string | null;
+    policyNameEn: string | null;
+    policyNameAr: string | null;
+    networkCode: string | null;
+    /** Co-pay rule: the class rule when configured, otherwise the NPHIES benefit. */
+    copay: PatientCopay | null;
+    copaySource: "CLASS" | "NPHIES" | null;
+    /** Active clinics excluded from this class. */
+    excludedClinics: ExcludedClinicInfo[];
 }
 
 export interface PatientRow {
@@ -178,6 +237,8 @@ export interface PolicyOption {
     nameEn: string;
     nameAr: string | null;
     policyNumber: string;
+    /** NPHIES network code of the class (VIP / NW1 / NW2 / NW3 ...). */
+    networkCode: string | null;
     expired: boolean;
     expiryDate: string | null;
     copayType: PolicyCopayType;
@@ -210,7 +271,10 @@ export interface PatientFormInput {
     payerId: string;
     policyId: string;
     memberId: string;
-    /** Reference of an eligibility check just performed in the modal (skips the automatic re-check). */
+    /**
+     * Reference of an eligibility check just performed in the modal. The server re-reads that audit row
+     * (never trusting the client) to persist the verified eligibility snapshot with the patient.
+     */
     eligibilityReference?: string | null;
 }
 
@@ -229,17 +293,15 @@ export interface PatientFormValues {
     memberId: string;
 }
 
+/** Discovery check: only the ID number is required; the rest is optional context for NPHIES. */
 export interface DraftEligibilityInput {
     identityType: IdentityType;
     nationalId: string;
-    fullNameEn: string;
-    fullNameAr: string;
-    dateOfBirth: string;
-    gender: Gender | "";
-    phone: string;
-    payerId: string;
-    policyId: string;
-    memberId: string;
+    fullNameEn?: string;
+    fullNameAr?: string;
+    dateOfBirth?: string;
+    gender?: Gender | "";
+    phone?: string;
 }
 
 export interface EligibilityCheckData {
@@ -247,6 +309,7 @@ export interface EligibilityCheckData {
     active: boolean;
     messageEn: string | null;
     messageAr: string | null;
+    /** Payer as returned by NPHIES. */
     payerNameEn: string | null;
     payerNameAr: string | null;
     planName: string | null;
@@ -258,6 +321,17 @@ export interface EligibilityCheckData {
     mode: NphiesMode;
     latencyMs: number;
     checkedAt: string;
+    /** True when the request was a discovery request (ID only). */
+    discovery: boolean;
+    /** `Coverage.subscriberId` returned by NPHIES (member / card ID). */
+    memberId: string | null;
+    /** `Coverage.network` returned by NPHIES. */
+    networkCode: string | null;
+    planClass: string | null;
+    payerNphiesId: string | null;
+    siteEligibility: SiteEligibility | null;
+    /** Cross-check against the organization's payers / classes. */
+    coverage: OrgCoverageMatch;
 }
 
 export interface VerifyPatientData {
@@ -1140,6 +1214,8 @@ export async function getPatientFormOptionsAction(): Promise<PatientsActionResul
                         nameEn: true,
                         nameAr: true,
                         policyNumber: true,
+                        networkName: true,
+                        standardTier: true,
                         copayType: true,
                         copayValue: true,
                         maxPatientShare: true,
@@ -1158,6 +1234,7 @@ export async function getPatientFormOptionsAction(): Promise<PatientsActionResul
                 nameEn: policy.nameEn,
                 nameAr: policy.nameAr,
                 policyNumber: policy.policyNumber ?? "",
+                networkCode: policy.networkName ?? policy.standardTier ?? null,
                 expired: policy.expiryDate !== null && ymd(policy.expiryDate) < today,
                 expiryDate: policy.expiryDate ? ymd(policy.expiryDate) : null,
                 copayType: policy.copayType,
@@ -1229,7 +1306,8 @@ export async function getPatientForEditAction(
 }
 
 /* -------------------------------------------------------------------------- */
-/* NPHIES eligibility (always through @/lib/nphies)                           */
+/* NPHIES discovery eligibility + organization coverage matching              */
+/* (always through @/lib/nphies)                                              */
 /* -------------------------------------------------------------------------- */
 
 interface EligibilitySubject {
@@ -1239,16 +1317,35 @@ interface EligibilitySubject {
     dateOfBirth: string | null;
     gender: Gender | null;
     phone: string | null;
-    memberId: string;
-    policyNumber: string | null;
-    provider: { nphiesPayerId: string | null; nameEn: string; nameAr: string };
-    fallbackPlanName: string | null;
 }
 
-function toEligibilityData(
-    response: NphiesServiceResponse<EligibilityResult>,
-    subject: EligibilitySubject,
-): EligibilityCheckData {
+/** What NPHIES said, independent of the transport (live response or stored audit row). */
+interface NphiesCoverageFacts {
+    state: EligibilityState;
+    discovery: boolean;
+    messageEn: string | null;
+    messageAr: string | null;
+    payerNphiesId: string | null;
+    payerNameEn: string | null;
+    payerNameAr: string | null;
+    planName: string | null;
+    planClass: string | null;
+    networkCode: string | null;
+    memberId: string | null;
+    siteEligibility: SiteEligibility | null;
+    copay: PatientCopay | null;
+    coverageLimit: number | null;
+    benefitEnd: string | null;
+}
+
+interface EligibilitySnapshot {
+    facts: NphiesCoverageFacts;
+    coverage: OrgCoverageMatch;
+    referenceNumber: string;
+    checkedAt: Date;
+}
+
+function factsFromResponse(response: NphiesServiceResponse<EligibilityResult>): NphiesCoverageFacts {
     const result = response.result;
     let state: EligibilityState;
 
@@ -1257,35 +1354,261 @@ function toEligibilityData(
     else if (result.outcome === "error") state = "ERROR";
     else state = "PENDING";
 
-    const copay: PatientCopay | null =
-        result !== null && result.copayPercentage !== null
-            ? { kind: "PERCENT", value: result.copayPercentage, cap: result.consultationCopayCap }
-            : null;
-
     return {
         state,
-        active: state === "ELIGIBLE",
+        discovery: result?.discovery ?? true,
         messageEn: result?.statusMessageEn ?? response.error?.messageEn ?? null,
         messageAr: result?.statusMessageAr ?? response.error?.messageAr ?? null,
-        payerNameEn: result?.payerNameEn ?? subject.provider.nameEn,
-        payerNameAr: result?.payerNameAr ?? subject.provider.nameAr,
-        planName: result?.planName ?? subject.fallbackPlanName,
-        copay,
+        payerNphiesId: result?.payerNphiesId ?? null,
+        payerNameEn: result?.payerNameEn ?? null,
+        payerNameAr: result?.payerNameAr ?? null,
+        planName: result?.planName ?? null,
+        planClass: result?.planClass ?? null,
+        networkCode: result?.networkCode ?? null,
+        memberId: result?.subscriberId ?? null,
+        siteEligibility: result?.siteEligibility ?? null,
+        copay:
+            result !== null && result.copayPercentage !== null
+                ? { kind: "PERCENT", value: result.copayPercentage, cap: result.consultationCopayCap }
+                : null,
         coverageLimit: result?.coverageLimit ?? null,
         benefitEnd: result?.benefitEnd ?? null,
-        cashFallbackRequired: result?.cashFallbackRequired ?? state !== "ELIGIBLE",
-        referenceNumber: response.referenceNumber,
-        mode: response.mode,
-        latencyMs: response.latencyMs,
-        checkedAt: new Date().toISOString(),
     };
 }
 
+/** Rebuilds the facts from the stored `nphies_transactions.response_payload.portalResult`. */
+function factsFromStoredEligibility(
+    payload: Prisma.JsonValue,
+    status: NphiesTransactionStatus,
+): NphiesCoverageFacts {
+    const portal = portalResultOf(payload);
+    const error = payloadErrorOf(payload);
+    const outcome = readString(portal, "outcome");
+    const policyStatus = readString(portal, "policyStatus");
+    const site = readString(portal, "siteEligibility");
+    const copayPercentage = readNumber(portal, "copayPercentage");
+    let state: EligibilityState;
+
+    if (portal === null || status === "ERROR" || outcome === "error") state = "ERROR";
+    else if (outcome === "complete") state = policyStatus === "active" ? "ELIGIBLE" : "EXPIRED";
+    else state = "PENDING";
+
+    return {
+        state,
+        discovery: portal?.["discovery"] === true,
+        messageEn: readString(portal, "statusMessageEn") ?? readString(error, "messageEn"),
+        messageAr: readString(portal, "statusMessageAr") ?? readString(error, "messageAr"),
+        payerNphiesId: readString(portal, "payerNphiesId"),
+        payerNameEn: readString(portal, "payerNameEn"),
+        payerNameAr: readString(portal, "payerNameAr"),
+        planName: readString(portal, "planName"),
+        planClass: readString(portal, "planClass"),
+        networkCode: readString(portal, "networkCode"),
+        memberId: readString(portal, "subscriberId"),
+        siteEligibility: site === "eligible" || site === "not-eligible" ? site : null,
+        copay:
+            copayPercentage !== null
+                ? { kind: "PERCENT", value: copayPercentage, cap: readNumber(portal, "consultationCopayCap") }
+                : null,
+        coverageLimit: readNumber(portal, "coverageLimit"),
+        benefitEnd: readString(portal, "benefitEnd"),
+    };
+}
+
+const coverageProviderSelect = {
+    id: true,
+    nameEn: true,
+    nameAr: true,
+    isActive: true,
+    contractExpiryDate: true,
+    autoSuspendOnExpiry: true,
+    policies: {
+        select: {
+            id: true,
+            nameEn: true,
+            nameAr: true,
+            networkName: true,
+            standardTier: true,
+            isActive: true,
+            rulesConfigured: true,
+            copayType: true,
+            copayValue: true,
+            maxPatientShare: true,
+            excludedClinics: {
+                select: { clinic: { select: { id: true, nameEn: true, nameAr: true, isActive: true } } },
+            },
+        },
+    },
+} satisfies Prisma.InsuranceProviderSelect;
+
+type CoverageProviderRecord = Prisma.InsuranceProviderGetPayload<{ select: typeof coverageProviderSelect }>;
+type CoveragePolicyRecord = CoverageProviderRecord["policies"][number];
+
+function emptyMatch(decision: CoverageDecision): OrgCoverageMatch {
+    return {
+        decision,
+        reason: null,
+        payerId: null,
+        payerNameEn: null,
+        payerNameAr: null,
+        policyId: null,
+        policyNameEn: null,
+        policyNameAr: null,
+        networkCode: null,
+        copay: null,
+        copaySource: null,
+        excludedClinics: [],
+    };
+}
+
+/** Co-pay rule of the center's class. Returns null while the class rules were never reviewed. */
+function copayFromPolicy(policy: CoveragePolicyRecord): PatientCopay | null {
+    if (!policy.rulesConfigured) return null;
+
+    if (policy.copayType === "PERCENTAGE") {
+        return {
+            kind: "PERCENT",
+            value: num(policy.copayValue),
+            cap: policy.maxPatientShare !== null ? num(policy.maxPatientShare) : null,
+        };
+    }
+
+    return { kind: "FIXED", value: num(policy.copayValue), cap: null };
+}
+
+/**
+ * Cross-checks the NPHIES answer with the organization's configuration (tenant-scoped):
+ *  1. the returned payer (`nphiesPayerId`, then name) must be one of the organization's payers,
+ *     active, and its contract must not be lapsed (autoSuspendOnExpiry + contractExpiryDate < today);
+ *  2. the returned `coverage.network` must match one of that payer's classes (networkName / standardTier)
+ *     and the class must be active.
+ */
+async function matchOrganizationCoverage(
+    ctx: Ctx,
+    facts: NphiesCoverageFacts,
+    today: string,
+): Promise<OrgCoverageMatch> {
+    if (facts.state === "ERROR") return emptyMatch("ERROR");
+    if (facts.state === "PENDING") return emptyMatch("PENDING");
+    if (facts.state !== "ELIGIBLE") return emptyMatch("NO_INSURANCE");
+
+    let provider: CoverageProviderRecord | null = null;
+    const payerLicense = facts.payerNphiesId?.trim() ?? "";
+    const payerName = facts.payerNameEn?.trim() ?? "";
+
+    if (payerLicense !== "") {
+        provider = await prisma.insuranceProvider.findFirst({
+            where: { organizationId: ctx.organizationId, nphiesPayerId: payerLicense },
+            select: coverageProviderSelect,
+        });
+    }
+
+    if (provider === null && payerName !== "") {
+        provider = await prisma.insuranceProvider.findFirst({
+            where: {
+                organizationId: ctx.organizationId,
+                nameEn: { equals: payerName, mode: "insensitive" },
+            },
+            select: coverageProviderSelect,
+        });
+    }
+
+    const networkCode = facts.networkCode?.trim() || null;
+    const base: OrgCoverageMatch = { ...emptyMatch("NOT_COVERED"), networkCode };
+
+    if (provider === null) {
+        return { ...base, reason: "PAYER_NOT_CONFIGURED" };
+    }
+
+    const wanted = (networkCode ?? "").toUpperCase();
+    const candidates =
+        wanted === ""
+            ? []
+            : provider.policies.filter((policy) =>
+                [policy.networkName, policy.standardTier].some(
+                    (value) => value !== null && value.trim().toUpperCase() === wanted,
+                ),
+            );
+    const policy = candidates.find((item) => item.isActive) ?? candidates[0] ?? null;
+
+    const lapsed =
+        provider.autoSuspendOnExpiry &&
+        provider.contractExpiryDate !== null &&
+        ymd(provider.contractExpiryDate) < today;
+
+    const classCopay = policy !== null ? copayFromPolicy(policy) : null;
+
+    const matched: OrgCoverageMatch = {
+        ...base,
+        payerId: provider.id,
+        payerNameEn: provider.nameEn,
+        payerNameAr: provider.nameAr,
+        policyId: policy?.id ?? null,
+        policyNameEn: policy?.nameEn ?? null,
+        policyNameAr: policy?.nameAr ?? null,
+        copay: classCopay ?? facts.copay,
+        copaySource: classCopay !== null ? "CLASS" : facts.copay !== null ? "NPHIES" : null,
+        excludedClinics:
+            policy === null
+                ? []
+                : policy.excludedClinics
+                    .filter((entry) => entry.clinic.isActive)
+                    .map((entry) => ({
+                        id: entry.clinic.id,
+                        nameEn: entry.clinic.nameEn,
+                        nameAr: entry.clinic.nameAr,
+                    })),
+    };
+
+    if (!provider.isActive) return { ...matched, reason: "PAYER_INACTIVE" };
+    if (lapsed) return { ...matched, reason: "PAYER_CONTRACT_EXPIRED" };
+    if (policy === null) return { ...matched, reason: "CLASS_NOT_CONFIGURED" };
+    if (!policy.isActive) return { ...matched, reason: "CLASS_INACTIVE" };
+    if (facts.siteEligibility === "not-eligible") return { ...matched, reason: "SITE_NOT_ELIGIBLE" };
+
+    return { ...matched, decision: "COVERED", reason: null };
+}
+
+function buildEligibilityData(
+    facts: NphiesCoverageFacts,
+    coverage: OrgCoverageMatch,
+    meta: { referenceNumber: string; mode: NphiesMode; latencyMs: number; checkedAt: Date },
+): EligibilityCheckData {
+    return {
+        state: facts.state,
+        active: facts.state === "ELIGIBLE",
+        messageEn: facts.messageEn,
+        messageAr: facts.messageAr,
+        payerNameEn: facts.payerNameEn,
+        payerNameAr: facts.payerNameAr,
+        planName: facts.planName,
+        copay: coverage.copay ?? facts.copay,
+        coverageLimit: facts.coverageLimit,
+        benefitEnd: facts.benefitEnd,
+        cashFallbackRequired: coverage.decision !== "COVERED",
+        referenceNumber: meta.referenceNumber,
+        mode: meta.mode,
+        latencyMs: meta.latencyMs,
+        checkedAt: meta.checkedAt.toISOString(),
+        discovery: facts.discovery,
+        memberId: facts.memberId,
+        networkCode: facts.networkCode,
+        planClass: facts.planClass,
+        payerNphiesId: facts.payerNphiesId,
+        siteEligibility: facts.siteEligibility,
+        coverage,
+    };
+}
+
+/**
+ * Sends a `discovery` CoverageEligibilityRequest (National ID / Iqama only, no insurer) through the
+ * NPHIES_MODE adapter, then cross-checks the answer with the organization's payers / classes.
+ */
 async function runEligibility(
     ctx: Ctx,
     subject: EligibilitySubject,
     clinicId: string | null,
-): Promise<EligibilityCheckData> {
+): Promise<{ data: EligibilityCheckData; facts: NphiesCoverageFacts }> {
     const patient: PortalPatient = {
         nationalId: subject.nationalId,
         identityType: identityTypeOf(subject.nationalId),
@@ -1294,25 +1617,27 @@ async function runEligibility(
         ...(subject.dateOfBirth ? { dateOfBirth: subject.dateOfBirth } : {}),
         ...(subject.gender ? { gender: subject.gender === "MALE" ? ("male" as const) : ("female" as const) } : {}),
         ...(subject.phone ? { phone: subject.phone } : {}),
-        insuranceMemberId: subject.memberId,
-        ...(subject.policyNumber ? { insurancePolicyNumber: subject.policyNumber } : {}),
     };
 
     const request: EligibilityCheckRequest = {
         organizationId: ctx.organizationId,
         patient,
-        payer: {
-            ...(subject.provider.nphiesPayerId ? { nphiesPayerId: subject.provider.nphiesPayerId } : {}),
-            nameEn: subject.provider.nameEn,
-            nameAr: subject.provider.nameAr,
-        },
+        purpose: ["discovery"],
         serviceDate: zonedDateString(new Date(), ctx.timezone),
     };
 
     // Builds the FHIR bundle, dispatches it through the NPHIES_MODE adapter and persists the
     // `nphies_transactions` audit row. Nothing is duplicated here.
     const response = await nphies.checkEligibility(request);
-    const data = toEligibilityData(response, subject);
+    const facts = factsFromResponse(response);
+    const today = zonedDateString(new Date(), ctx.timezone);
+    const coverage = await matchOrganizationCoverage(ctx, facts, today);
+    const data = buildEligibilityData(facts, coverage, {
+        referenceNumber: response.referenceNumber,
+        mode: response.mode,
+        latencyMs: response.latencyMs,
+        checkedAt: new Date(),
+    });
 
     if (response.transactionId !== null) {
         await writeAudit(ctx, {
@@ -1322,31 +1647,170 @@ async function runEligibility(
             clinicId,
             metadata: {
                 type: "ELIGIBILITY",
+                purpose: "discovery",
                 status: response.status,
                 mode: response.mode,
                 referenceNumber: response.referenceNumber,
+                decision: coverage.decision,
                 source: "patients-directory",
             },
         });
     }
 
-    return data;
+    return { data, facts };
 }
 
-async function applyVerifiedCopay(
+/* ----------------------- eligibility snapshot persistence ----------------------- */
+
+function snapshotStatusOf(decision: CoverageDecision): PatientEligibilityStatus {
+    switch (decision) {
+        case "COVERED":
+            return "ELIGIBLE_COVERED";
+        case "NOT_COVERED":
+            return "ACTIVE_NOT_COVERED";
+        case "NO_INSURANCE":
+            return "NO_ACTIVE_INSURANCE";
+        default:
+            return "NOT_CHECKED";
+    }
+}
+
+function dateOrNull(value: string | null): Date | null {
+    return value !== null && parseDateString(value) !== null ? new Date(`${value}T00:00:00.000Z`) : null;
+}
+
+function snapshotColumns(snapshot: EligibilitySnapshot) {
+    return {
+        eligibilityStatus: snapshotStatusOf(snapshot.coverage.decision),
+        eligibilityCheckedAt: snapshot.checkedAt,
+        eligibilityReference: snapshot.referenceNumber.slice(0, 64),
+        eligibilityNetworkCode: snapshot.facts.networkCode,
+        eligibilityBenefitEnd: dateOrNull(snapshot.facts.benefitEnd),
+    };
+}
+
+function copayColumns(copay: PatientCopay | null): {
+    copayPercentage?: Prisma.Decimal | null;
+    copayFixedCap?: Prisma.Decimal | null;
+} {
+    if (copay === null) return {};
+
+    if (copay.kind === "PERCENT") {
+        return {
+            copayPercentage: new Prisma.Decimal(copay.value),
+            copayFixedCap: copay.cap !== null ? new Prisma.Decimal(copay.cap) : null,
+        };
+    }
+
+    // FIXED co-pay: the class rule is applied from the policy (see resolveCopay).
+    return { copayPercentage: null, copayFixedCap: null };
+}
+
+/**
+ * Re-reads the eligibility audit row the modal just produced (never trusting the client), and
+ * recomputes the organization match on the server. Returns null when the row is missing / too old.
+ */
+async function loadSnapshotFromReference(
+    ctx: Ctx,
+    reference: string,
+    nationalId: string,
+    today: string,
+): Promise<EligibilitySnapshot | null> {
+    const tx = await prisma.nphiesTransaction.findFirst({
+        where: {
+            organizationId: ctx.organizationId,
+            referenceNumber: reference,
+            transactionType: "ELIGIBILITY",
+            patientNationalId: nationalId,
+            createdAt: { gte: new Date(Date.now() - RECENT_VERIFICATION_MS) },
+        },
+        orderBy: { createdAt: "desc" },
+        select: { responsePayload: true, status: true, createdAt: true, referenceNumber: true },
+    });
+
+    if (!tx) return null;
+
+    const facts = factsFromStoredEligibility(tx.responsePayload, tx.status);
+    const coverage = await matchOrganizationCoverage(ctx, facts, today);
+
+    return { facts, coverage, referenceNumber: tx.referenceNumber, checkedAt: tx.createdAt };
+}
+
+/** Persists the verified eligibility snapshot (+ class co-pay when the saved class is the matched one). */
+async function saveSnapshot(
     ctx: Ctx,
     patientId: string,
-    eligibility: EligibilityCheckData,
+    clinicId: string,
+    snapshot: EligibilitySnapshot,
+    saved: ResolvedInsurance | null,
 ): Promise<void> {
-    if (eligibility.state !== "ELIGIBLE" || eligibility.copay === null) return;
+    if (snapshotStatusOf(snapshot.coverage.decision) === "NOT_CHECKED") return;
+
+    const copay =
+        saved !== null &&
+            snapshot.coverage.decision === "COVERED" &&
+            saved.policy !== null &&
+            saved.policy.id === snapshot.coverage.policyId
+            ? copayColumns(snapshot.coverage.copay)
+            : {};
 
     await prisma.patient.updateMany({
-        where: { id: patientId, organizationId: ctx.organizationId, clinicId: { in: ctx.clinicIds } },
-        data: {
-            copayPercentage: new Prisma.Decimal(eligibility.copay.value),
-            copayFixedCap: eligibility.copay.cap !== null ? new Prisma.Decimal(eligibility.copay.cap) : null,
-        },
+        where: { id: patientId, organizationId: ctx.organizationId, clinicId },
+        data: { ...snapshotColumns(snapshot), ...copay },
     });
+}
+
+/**
+ * After a save: persist the eligibility snapshot. A check performed seconds earlier in the modal
+ * (its reference) is reused; otherwise an insured patient is re-checked automatically.
+ * Never fails the save (the patient is already stored).
+ */
+async function syncEligibilitySnapshot(
+    ctx: Ctx,
+    args: {
+        patientId: string;
+        clinicId: string;
+        values: ValidatedPatient;
+        insurance: ResolvedInsurance | null;
+        reference: string | null;
+    },
+): Promise<void> {
+    try {
+        const today = zonedDateString(new Date(), ctx.timezone);
+        let snapshot: EligibilitySnapshot | null = null;
+
+        if (args.reference !== null) {
+            snapshot = await loadSnapshotFromReference(ctx, args.reference, args.values.nationalId, today);
+        }
+
+        if (snapshot === null && args.insurance !== null) {
+            const { data, facts } = await runEligibility(
+                ctx,
+                {
+                    nationalId: args.values.nationalId,
+                    fullNameEn: args.values.fullNameEn,
+                    fullNameAr: args.values.fullNameAr,
+                    dateOfBirth: args.values.dateOfBirthIso,
+                    gender: args.values.gender,
+                    phone: args.values.phone,
+                },
+                args.clinicId,
+            );
+
+            snapshot = {
+                facts,
+                coverage: data.coverage,
+                referenceNumber: data.referenceNumber,
+                checkedAt: new Date(data.checkedAt),
+            };
+        }
+
+        if (snapshot === null) return;
+
+        await saveSnapshot(ctx, args.patientId, args.clinicId, snapshot, args.insurance);
+    } catch (error) {
+        console.error("[syncEligibilitySnapshot]", error);
+    }
 }
 
 const verifyPatientSelect = {
@@ -1359,12 +1823,15 @@ const verifyPatientSelect = {
     gender: true,
     phone: true,
     insuranceProviderId: true,
+    insurancePolicyId: true,
     insuranceMemberId: true,
-    insuranceProvider: { select: { nphiesPayerId: true, nameEn: true, nameAr: true, isActive: true } },
-    insurancePolicy: { select: { policyNumber: true, nameEn: true } },
 } satisfies Prisma.PatientSelect;
 
-/** "Verify NPHIES" row action (insured patients only). */
+/**
+ * "Verify NPHIES" row action (insured patients only): a discovery check by ID. When the center
+ * covers the returned payer / class, the patient's payer, class, member ID and co-pay are refreshed
+ * from the verified result; otherwise only the eligibility snapshot is stored.
+ */
 export async function verifyPatientNphiesAction(
     patientId: string,
 ): Promise<PatientsActionResult<VerifyPatientData>> {
@@ -1382,19 +1849,11 @@ export async function verifyPatientNphiesAction(
             return invalid("The requested record could not be found. Refresh and try again.", "RECORD_NOT_FOUND");
         }
 
-        const provider = patient.insuranceProvider;
-
-        if (!patient.insuranceProviderId || !provider) {
+        if (!patient.insuranceProviderId) {
             return invalid("This is a cash patient. There is no insurance coverage to verify.", "NO_COVERAGE");
         }
 
-        if (!provider.isActive) return invalid("The insurance company is inactive.", "PROVIDER_INACTIVE");
-
-        const memberId = patient.insuranceMemberId?.trim() ?? "";
-
-        if (memberId === "") return invalid("The insurance member ID is missing.", "MISSING_MEMBER_ID");
-
-        const eligibility = await runEligibility(
+        const { data: eligibility, facts } = await runEligibility(
             ctx,
             {
                 nationalId: patient.nationalId.trim(),
@@ -1403,19 +1862,39 @@ export async function verifyPatientNphiesAction(
                 dateOfBirth: patient.dateOfBirth ? ymd(patient.dateOfBirth) : null,
                 gender: patient.gender,
                 phone: patient.phone,
-                memberId,
-                policyNumber: patient.insurancePolicy?.policyNumber ?? null,
-                provider: {
-                    nphiesPayerId: provider.nphiesPayerId,
-                    nameEn: provider.nameEn,
-                    nameAr: provider.nameAr,
-                },
-                fallbackPlanName: patient.insurancePolicy?.nameEn ?? null,
             },
             patient.clinicId,
         );
 
-        await applyVerifiedCopay(ctx, patient.id, eligibility);
+        const status = snapshotStatusOf(eligibility.coverage.decision);
+
+        if (status !== "NOT_CHECKED") {
+            const match = eligibility.coverage;
+            const verifiedPayerId = match.decision === "COVERED" ? match.payerId : null;
+            const snapshot: EligibilitySnapshot = {
+                facts,
+                coverage: match,
+                referenceNumber: eligibility.referenceNumber,
+                checkedAt: new Date(eligibility.checkedAt),
+            };
+
+            const data: Prisma.PatientUncheckedUpdateManyInput = {
+                ...snapshotColumns(snapshot),
+                ...(verifiedPayerId !== null
+                    ? {
+                        insuranceProviderId: verifiedPayerId,
+                        insurancePolicyId: match.policyId,
+                        ...(facts.memberId !== null ? { insuranceMemberId: facts.memberId } : {}),
+                        ...copayColumns(match.copay),
+                    }
+                    : {}),
+            };
+
+            await prisma.patient.updateMany({
+                where: { id: patient.id, organizationId: ctx.organizationId, clinicId: patient.clinicId },
+                data,
+            });
+        }
 
         const row = await loadRow(ctx, patient.id);
 
@@ -1429,16 +1908,17 @@ export async function verifyPatientNphiesAction(
     });
 }
 
-/** "Check NPHIES Eligibility" inside the Register / Edit modal (works before the patient is saved). */
+/**
+ * "Check NPHIES Eligibility" inside the Register / Edit modal (works before the patient is saved).
+ * Only a valid 10-digit National ID / Iqama is required: payer, class and member ID are optional and
+ * never sent — NPHIES discovers the coverage and the center's rules are applied to the answer.
+ */
 export async function checkDraftEligibilityAction(
     input: DraftEligibilityInput,
 ): Promise<PatientsActionResult<EligibilityCheckData>> {
     return withSession("checkDraftEligibilityAction", async (ctx) => {
         const nationalId = toLatinDigits(cleanText(input?.nationalId));
         const identityType = input?.identityType;
-        const payerId = cleanText(input?.payerId);
-        const policyId = cleanText(input?.policyId);
-        const memberId = cleanText(input?.memberId);
 
         if (!NATIONAL_ID_PATTERN.test(nationalId)) {
             return invalid(
@@ -1450,29 +1930,10 @@ export async function checkDraftEligibilityAction(
 
         assertIdentityMatches(identityType, nationalId);
 
-        if (!validUuid(payerId)) return invalid("Select an insurance payer.", "INVALID_PAYER", "payerId");
-        if (memberId.length < 3 || memberId.length > 40) {
-            return invalid("Enter a valid member / card ID.", "MISSING_MEMBER_ID", "memberId");
-        }
-
-        const provider = await prisma.insuranceProvider.findFirst({
-            where: { id: payerId, organizationId: ctx.organizationId, isActive: true },
-            select: { nphiesPayerId: true, nameEn: true, nameAr: true },
-        });
-
-        if (!provider) return invalid("The selected insurance payer is not available.", "PROVIDER_INACTIVE", "payerId");
-
-        const policy = validUuid(policyId)
-            ? await prisma.insurancePolicy.findFirst({
-                where: { id: policyId, providerId: payerId, organizationId: ctx.organizationId },
-                select: { policyNumber: true, nameEn: true },
-            })
-            : null;
-
         const dateOfBirth = cleanText(input?.dateOfBirth);
         const phone = normalizeSaudiMobile(cleanText(input?.phone));
 
-        const eligibility = await runEligibility(
+        const { data } = await runEligibility(
             ctx,
             {
                 nationalId,
@@ -1481,15 +1942,11 @@ export async function checkDraftEligibilityAction(
                 dateOfBirth: parseDateString(dateOfBirth) ? dateOfBirth : null,
                 gender: input?.gender === "MALE" || input?.gender === "FEMALE" ? input.gender : null,
                 phone,
-                memberId,
-                policyNumber: policy?.policyNumber ?? null,
-                provider,
-                fallbackPlanName: policy?.nameEn ?? null,
             },
             null,
         );
 
-        return { success: true, data: eligibility };
+        return { success: true, data };
     });
 }
 
@@ -1746,76 +2203,6 @@ async function nextFileNumber(organizationId: string): Promise<string> {
     return `MRN-${current === null || current === undefined ? 1001 : Number(current) + 1}`;
 }
 
-/**
- * After a save that touched the insurance identity, re-check eligibility so the table status and
- * co-pay always reflect NPHIES. A check performed seconds earlier in the modal is reused.
- */
-async function syncEligibilityAfterSave(
-    ctx: Ctx,
-    patientId: string,
-    clinicId: string,
-    values: ValidatedPatient,
-    insurance: ResolvedInsurance,
-    reference: string | null,
-): Promise<void> {
-    try {
-        if (reference !== null && reference !== "") {
-            const tx = await prisma.nphiesTransaction.findFirst({
-                where: {
-                    organizationId: ctx.organizationId,
-                    referenceNumber: reference,
-                    transactionType: "ELIGIBILITY",
-                    patientNationalId: values.nationalId,
-                    createdAt: { gte: new Date(Date.now() - RECENT_VERIFICATION_MS) },
-                },
-                orderBy: { createdAt: "desc" },
-                select: { responsePayload: true },
-            });
-
-            if (tx) {
-                const portal = portalResultOf(tx.responsePayload);
-                const copay = readNumber(portal, "copayPercentage");
-
-                if (portal !== null && readString(portal, "policyStatus") === "active" && copay !== null) {
-                    const cap = readNumber(portal, "consultationCopayCap");
-
-                    await prisma.patient.updateMany({
-                        where: { id: patientId, organizationId: ctx.organizationId, clinicId },
-                        data: {
-                            copayPercentage: new Prisma.Decimal(copay),
-                            copayFixedCap: cap !== null ? new Prisma.Decimal(cap) : null,
-                        },
-                    });
-                }
-
-                return;
-            }
-        }
-
-        const eligibility = await runEligibility(
-            ctx,
-            {
-                nationalId: values.nationalId,
-                fullNameEn: values.fullNameEn,
-                fullNameAr: values.fullNameAr,
-                dateOfBirth: values.dateOfBirthIso,
-                gender: values.gender,
-                phone: values.phone,
-                memberId: values.memberId ?? "",
-                policyNumber: insurance.policy?.policyNumber ?? null,
-                provider: insurance.provider,
-                fallbackPlanName: insurance.policy?.nameEn ?? null,
-            },
-            clinicId,
-        );
-
-        await applyVerifiedCopay(ctx, patientId, eligibility);
-    } catch (error) {
-        // The patient is already saved; a failed background check must never fail the save.
-        console.error("[syncEligibilityAfterSave]", error);
-    }
-}
-
 export async function createPatientAction(
     input: PatientFormInput,
 ): Promise<PatientsActionResult<SavePatientData>> {
@@ -1894,15 +2281,18 @@ export async function createPatientAction(
             metadata: { source: "patients-directory", insured: values.insured },
         });
 
-        if (insurance !== null) {
-            await syncEligibilityAfterSave(
-                ctx,
-                createdId,
+        // Persist the verified eligibility snapshot (payer / class / member / co-pay / status).
+        // Cash patients keep the snapshot too when a check was run (Case B / C).
+        const reference = cleanText(input?.eligibilityReference) || null;
+
+        if (insurance !== null || reference !== null) {
+            await syncEligibilitySnapshot(ctx, {
+                patientId: createdId,
                 clinicId,
                 values,
                 insurance,
-                cleanText(input?.eligibilityReference) || null,
-            );
+                reference,
+            });
         }
 
         const row = await loadRow(ctx, createdId);
@@ -1959,6 +2349,7 @@ export async function updatePatientAction(
         }
 
         const insurance = await resolveInsurance(ctx, values, existing.insurancePolicyId, today);
+        const reference = cleanText(input?.eligibilityReference) || null;
 
         const insuranceChanged =
             insurance !== null &&
@@ -1985,7 +2376,21 @@ export async function updatePatientAction(
                 insurancePolicyId: insurance?.policy?.id ?? null,
                 insuranceMemberId: values.memberId,
                 ...(insurance === null
-                    ? { copayPercentage: null, copayFixedCap: null, insuranceApprovalCode: null }
+                    ? {
+                        copayPercentage: null,
+                        copayFixedCap: null,
+                        insuranceApprovalCode: null,
+                        // Back to cash without a fresh check: the old eligibility snapshot no longer applies.
+                        ...(reference === null
+                            ? {
+                                eligibilityStatus: "NOT_CHECKED" as const,
+                                eligibilityCheckedAt: null,
+                                eligibilityReference: null,
+                                eligibilityNetworkCode: null,
+                                eligibilityBenefitEnd: null,
+                            }
+                            : {}),
+                    }
                     : seed !== null
                         ? { copayPercentage: seed.copayPercentage, copayFixedCap: seed.copayFixedCap }
                         : {}),
@@ -2004,15 +2409,14 @@ export async function updatePatientAction(
             metadata: { source: "patients-directory", insured: values.insured, insuranceChanged },
         });
 
-        if (insurance !== null && insuranceChanged) {
-            await syncEligibilityAfterSave(
-                ctx,
-                existing.id,
-                existing.clinicId,
+        if (insurance !== null ? insuranceChanged || reference !== null : reference !== null) {
+            await syncEligibilitySnapshot(ctx, {
+                patientId: existing.id,
+                clinicId: existing.clinicId,
                 values,
                 insurance,
-                cleanText(input?.eligibilityReference) || null,
-            );
+                reference,
+            });
         }
 
         const row = await loadRow(ctx, existing.id);

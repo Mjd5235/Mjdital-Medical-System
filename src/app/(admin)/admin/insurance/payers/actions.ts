@@ -1,8 +1,19 @@
 // app/admin/insurance/payers/actions.ts
-// schema.prisma: no changes are required. The existing schema already has standardTier, rulesConfigured and a nullable policyNumber.
+// schema.prisma: no changes are required. providerCode and contractExpiryDate are already nullable.
+//
+// STATUS: this file has NOT been compiled or run. Run `npx tsc --noEmit` and `npm run build` before deploying.
+// NOT REVIEWED: the classes/policies, reception and shared insurance modules were not supplied. Check that none of
+// them requires providerCode or contractExpiryDate on an active payer. A null expiry date means "never lapsed".
+//
+// ACTIVATION RULES
+// - Activation needs only a NPHIES Payer ID. Provider Code and Contract Expiry Date are optional.
+// - Auto-suspend applies only when an expiry date exists AND has passed AND autoSuspendOnExpiry is true.
+// - A lapsed contract with auto-suspend on stays blocked until the date is extended, cleared,
+//   or auto-suspend is turned off in Contract Settings.
 "use server";
 
 import { AuditActionType, PolicyCopayType, Prisma } from "@prisma/client";
+import { revalidatePath } from "next/cache";
 import { headers } from "next/headers";
 import { prisma } from "@/lib/db/prisma";
 import { requirePortalSession } from "@/lib/auth/guard";
@@ -51,8 +62,10 @@ export interface PayerFormInput {
 
 export interface ContractInput {
     payerId: string;
-    providerCode: string;
-    contractExpiryDate: string;
+    /** Optional: null or empty clears the stored code. */
+    providerCode: string | null;
+    /** Optional (YYYY-MM-DD): null or empty means an open-ended contract. */
+    contractExpiryDate: string | null;
     autoSuspendOnExpiry: boolean;
 }
 
@@ -115,10 +128,28 @@ const BUCKET = "insurance-contracts";
 const TAX_PATTERN = /^3\d{13}3$/;
 const NPHIES_PATTERN = /^[A-Z0-9][A-Z0-9._-]{1,39}$/;
 const PROVIDER_CODE_PATTERN = /^[A-Z0-9][A-Z0-9._/-]{1,39}$/;
+const EXPIRY_PATTERN = /^20\d{2}-\d{2}-\d{2}$/;
 const NAME_PATTERN = /^[\p{L}\p{M}\p{N}][\p{L}\p{M}\p{N}\s.,&'’()\-/]*$/u;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const OFFICIAL_LOCKED_MESSAGE = "Official NPHIES master data cannot be modified.";
 const OFFICIAL_ID_MESSAGE = "This NPHIES Payer ID belongs to an official payer. Import the NPHIES directory instead.";
+const NPHIES_REQUIRED_MESSAGE = "Add the NPHIES Payer ID before activating.";
+const CONTRACT_EXPIRED_MESSAGE =
+    "This contract has expired. Extend or clear the expiry date, or turn off auto-suspend.";
+
+/** Both routes render payer/class data (cards show "x of y classes active"), so every mutation refreshes both. */
+const PAYERS_PATH = "/admin/insurance/payers";
+const POLICIES_PATH = "/admin/insurance/policies";
+
+function revalidateInsurance(): void {
+    try {
+        revalidatePath(PAYERS_PATH);
+        revalidatePath(POLICIES_PATH);
+    } catch (error) {
+        // Cache invalidation must never turn a committed mutation into a reported failure.
+        console.error("[payers] revalidatePath failed", error);
+    }
+}
 
 const payerSelect = {
     id: true,
@@ -171,12 +202,10 @@ function isOfficialPayer(nphiesPayerId: string | null): boolean {
     return nphiesPayerId !== null && DIRECTORY_IDS.has(nphiesPayerId);
 }
 
+/** A contract without an expiry date is open-ended: it is never expired and never auto-suspended. */
 function isLapsed(record: { autoSuspendOnExpiry: boolean; contractExpiryDate: Date | null }): boolean {
-    return (
-        record.autoSuspendOnExpiry &&
-        record.contractExpiryDate !== null &&
-        record.contractExpiryDate.toISOString().slice(0, 10) < todayInRiyadh()
-    );
+    if (!record.contractExpiryDate || !record.autoSuspendOnExpiry) return false;
+    return record.contractExpiryDate.toISOString().slice(0, 10) < todayInRiyadh();
 }
 
 function mapPayer(record: PayerRecord): PayerRow {
@@ -448,6 +477,7 @@ export async function importNphiesDirectoryAction(): Promise<PayerActionResult<{
             })),
             skipDuplicates: true,
         });
+        revalidateInsurance();
         await writeAudit(session, AuditActionType.CREATE, session.organizationId, {
             change: "nphies-directory-import",
             imported: result.count,
@@ -473,6 +503,7 @@ export async function createPayerAction(
             data: { ...data, id: input.id, organizationId: session.organizationId, isActive: false },
             select: payerSelect,
         });
+        revalidateInsurance();
         await writeAudit(session, AuditActionType.CREATE, created.id, { nameEn: created.nameEn });
 
         return { success: true, data: { payer: mapPayer(created) } };
@@ -500,38 +531,45 @@ export async function updatePayerAction(
             data,
             select: payerSelect,
         });
+        revalidateInsurance();
         await writeAudit(session, AuditActionType.UPDATE, updated.id, { change: "details" });
 
         return { success: true, data: { payer: mapPayer(updated) } };
     });
 }
 
-/** Saves the contract, activates the company and seeds the four standard classes (never overwriting existing ones). */
+/**
+ * Saves the optional contract metadata, activates the company and seeds the four standard classes
+ * (never overwriting existing ones).
+ */
 export async function saveContractAction(input: ContractInput): Promise<PayerActionResult<{ payer: PayerRow }>> {
     return withAdmin("saveContractAction", async (session) => {
         const { organizationId } = session;
-        const existing = await prisma.insuranceProvider.findFirst({
-            where: { id: UUID_PATTERN.test(text(input?.payerId)) ? text(input.payerId) : "", organizationId },
-            select: { id: true, nphiesPayerId: true },
-        });
+        const existing = await findOwned(organizationId, text(input?.payerId));
         if (!existing) return notFound();
-        if (!existing.nphiesPayerId) return fail("Add the NPHIES Payer ID before activating.", "NPHIES_REQUIRED");
+        if (!existing.nphiesPayerId) return fail(NPHIES_REQUIRED_MESSAGE, "NPHIES_REQUIRED");
 
-        const providerCode = text(input.providerCode).toUpperCase();
-        if (!PROVIDER_CODE_PATTERN.test(providerCode)) return fail("Enter a valid provider code.", "INVALID_PROVIDER_CODE");
-
-        const expiryText = text(input.contractExpiryDate);
-        const expiry = new Date(`${expiryText}T00:00:00.000Z`);
-        if (
-            !/^20\d{2}-\d{2}-\d{2}$/.test(expiryText) ||
-            Number.isNaN(expiry.getTime()) ||
-            expiry.toISOString().slice(0, 10) !== expiryText
-        ) {
-            return fail("Enter a valid contract expiry date.", "INVALID_EXPIRY");
+        const providerCode = text(input.providerCode).toUpperCase() || null;
+        if (providerCode && !PROVIDER_CODE_PATTERN.test(providerCode)) {
+            return fail("Enter a valid provider code or leave it empty.", "INVALID_PROVIDER_CODE");
         }
+
+        const expiryText = text(input.contractExpiryDate) || null;
+        let expiry: Date | null = null;
+        if (expiryText) {
+            expiry = new Date(`${expiryText}T00:00:00.000Z`);
+            if (
+                !EXPIRY_PATTERN.test(expiryText) ||
+                Number.isNaN(expiry.getTime()) ||
+                expiry.toISOString().slice(0, 10) !== expiryText
+            ) {
+                return fail("Enter a valid contract expiry date or leave it empty.", "INVALID_EXPIRY");
+            }
+        }
+
         if (typeof input.autoSuspendOnExpiry !== "boolean") return fail("The request is invalid.");
-        if (input.autoSuspendOnExpiry && expiryText < todayInRiyadh()) {
-            return fail("This contract has expired. Extend the expiry date first.", "CONTRACT_EXPIRED");
+        if (isLapsed({ autoSuspendOnExpiry: input.autoSuspendOnExpiry, contractExpiryDate: expiry })) {
+            return fail(CONTRACT_EXPIRED_MESSAGE, "CONTRACT_EXPIRED");
         }
 
         const updated = await prisma.$transaction(async (tx) => {
@@ -551,7 +589,7 @@ export async function saveContractAction(input: ContractInput): Promise<PayerAct
                 select: payerSelect,
             });
         });
-
+        revalidateInsurance();
         await writeAudit(session, AuditActionType.UPDATE, updated.id, {
             change: "contract",
             providerCode,
@@ -563,7 +601,10 @@ export async function saveContractAction(input: ContractInput): Promise<PayerAct
     });
 }
 
-/** Activating seeds the standard classes; deactivating switches every class of the company off. */
+/**
+ * One-click activation: no contract metadata is required.
+ * Activating seeds the standard classes; deactivating switches every class of the company off.
+ */
 export async function setPayerActiveStatusAction(
     payerId: string,
     isActive: boolean,
@@ -576,13 +617,8 @@ export async function setPayerActiveStatusAction(
         if (!existing) return notFound();
 
         if (isActive) {
-            const current = mapPayer(existing);
-            if (!current.providerCode || !current.contractExpiryDate) {
-                return fail("Complete the contract settings before activating.", "CONTRACT_REQUIRED");
-            }
-            if (current.autoSuspendOnExpiry && current.contractExpiryDate < todayInRiyadh()) {
-                return fail("This contract has expired. Extend the expiry date first.", "CONTRACT_EXPIRED");
-            }
+            if (!existing.nphiesPayerId) return fail(NPHIES_REQUIRED_MESSAGE, "NPHIES_REQUIRED");
+            if (isLapsed(existing)) return fail(CONTRACT_EXPIRED_MESSAGE, "CONTRACT_EXPIRED");
         }
 
         const updated = await prisma.$transaction(async (tx) => {
@@ -605,6 +641,7 @@ export async function setPayerActiveStatusAction(
                 select: payerSelect,
             });
         });
+        revalidateInsurance();
         await writeAudit(session, AuditActionType.UPDATE, updated.id, { change: "status", isActive });
 
         return { success: true, data: { payer: mapPayer(updated) } };
@@ -648,6 +685,7 @@ export async function deletePayerAction(payerId: string): Promise<PayerActionRes
             });
             await tx.insuranceProvider.delete({ where: { id: existing.id, organizationId } });
         });
+        revalidateInsurance();
 
         // The record is already gone: nothing below may turn this into a failure (the row is read before deleting, never after).
         if (existing.contractFilePath) await removeObject(existing.contractFilePath);

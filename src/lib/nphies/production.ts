@@ -3,6 +3,10 @@
  * NPHIES Production adapter — dispatches FHIR R4 message Bundles to the NPHIES HSB:
  *   POST https://hsb.nphies.sa/api/fs/fhir/$process-message
  *
+ * Selected by `NPHIES_MODE=production` (the facade in ./index.ts). The payload is exactly the same
+ * HL7 FHIR R4 Bundle the simulator receives — including `CoverageEligibilityRequest` with
+ * `purpose: ["discovery"]` (no insurer; only the patient National ID / Iqama).
+ *
  * Uses `node:https` (no extra dependency) so a mutual-TLS client certificate can be
  * attached through an `https.Agent`. Server-side only (Node.js runtime, never Edge/browser).
  *
@@ -11,6 +15,7 @@
  *   - `hooks.getAuthHeaders` → inject extra headers (API gateway key, tracing IDs, etc.).
  *   - `config.senderLicenseId` / `config.receiverLicenseId` → override license IDs
  *     (e.g. when the NPHIES-issued sender license differs from `CenterSettings.nphiesFacilityId`).
+ *     The receiver override never applies to `discovery` messages (they are addressed to NPHIES).
  */
 
 import { readFileSync } from "node:fs";
@@ -152,7 +157,11 @@ function applyLicenseOverrides(bundle: FhirBundle, config: NphiesProductionConfi
         }
     }
 
-    if (config.receiverLicenseId !== undefined) {
+    // `discovery` eligibility messages are addressed to the NPHIES platform, never to a payer license.
+    const isDiscovery =
+        findResource(copy, "CoverageEligibilityRequest")?.purpose.includes("discovery") === true;
+
+    if (config.receiverLicenseId !== undefined && !isDiscovery) {
         const id = config.receiverLicenseId;
         header.destination = [
             {

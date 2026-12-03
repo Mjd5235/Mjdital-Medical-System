@@ -3,13 +3,22 @@
  * NPHIES Smart Simulator — deterministic, FHIR-R4-compliant response engine.
  *
  * Test triggers (last digit of the patient's National ID / Iqama):
- *   1 → Bupa Arabia (VIP), 0% co-pay, immediate approval for everything
- *   2 → Tawuniya (Standard), 20% co-pay (consultation capped at 100 SAR),
+ *   1 → Bupa Arabia, network VIP, 0% co-pay, immediate approval for everything
+ *   2 → Tawuniya, network NW1 (Standard / Class B), 20% co-pay (consultation capped at 100 SAR),
  *       services > 500 SAR are `queued` and resolve to `complete` after the poll threshold
- *   3 → Medgulf (Limited), 10% co-pay, rejects dental / cosmetic / CT scan
- *   0 → Inactive / expired policy
- *   other (valid 10-digit ID starting with 1 or 2) → Standard approved, 15% co-pay
+ *   3 → Medgulf, network NW3 (Limited / Class C), 10% co-pay, rejects dental / cosmetic / CT scan.
+ *       Active in NPHIES, but typically inactive / excluded in the organization's configuration
+ *   9 → NO active insurance (`inforce: false`)
+ *   other (valid 10-digit ID starting with 1 or 2) → Al Rajhi Takaful, network NW2, 15% co-pay,
+ *       `siteEligibility: eligible`
  *   invalid format → FHIR OperationOutcome validation error
+ *
+ * Discovery (`CoverageEligibilityRequest.purpose = ["discovery"]`): the request carries only the
+ * Patient identifier (no insurer / Coverage). Active profiles return `Coverage.network`,
+ * `Coverage.subscriberId` (a deterministic member ID), the insurer Organization and the
+ * `siteEligibility` extension. For profiles 1 / 2 / 3 / default the insurer is taken from the
+ * organization's own payer catalog (`InsuranceProvider.nphiesPayerId`) when the payer exists there,
+ * so the center-side cross-check exercises real tenant data (injected through `payerCatalog`).
  *
  * Extra deterministic rules:
  *   - Claim lines needing prior approval (radiology, procedure, flagged, or > 500 SAR non-consultation)
@@ -62,6 +71,16 @@ import type {
 /* Options                                                                    */
 /* ========================================================================== */
 
+/** Payer as known to the simulator (also the shape of the organization's payer catalog rows). */
+export interface SimPayer {
+    licenseId: string;
+    nameEn: string;
+    nameAr: string;
+}
+
+/** Returns the organization's payers that have an NPHIES payer ID (active or not). */
+export type SimulatorPayerCatalog = (organizationId: string) => Promise<SimPayer[]>;
+
 export interface NphiesSimulatorOptions {
     /** Artificial network latency per call. */
     latencyMs?: number;
@@ -69,6 +88,8 @@ export interface NphiesSimulatorOptions {
     queueDelayMs?: number;
     /** Injectable clock for tests. */
     now?: () => Date;
+    /** Organization payer catalog used to resolve the discovered insurer (tenant-scoped). */
+    payerCatalog?: SimulatorPayerCatalog;
 }
 
 const DEFAULT_LATENCY_MS = 250;
@@ -83,19 +104,18 @@ const SFDA_CODE_PATTERN = /^[0-9A-Za-z-]{4,20}$/;
 
 type CoverageProfileKey = "VIP" | "STANDARD" | "LIMITED" | "INACTIVE" | "DEFAULT";
 
-interface SimPayer {
-    licenseId: string;
-    nameEn: string;
-    nameAr: string;
-}
-
 interface CoverageProfile {
     key: CoverageProfileKey;
     active: boolean;
     payer: SimPayer;
+    /** Matches the organization's own payer (by name) in the injected catalog. */
+    payerPattern: RegExp;
     planCode: string;
     planName: string;
     planClass: string;
+    /** `Coverage.network` — null when there is no active coverage. */
+    networkCode: string | null;
+    memberPrefix: string;
     copayPercent: number;
     consultationCopayCap: number | null;
     coverageLimit: number;
@@ -122,9 +142,12 @@ const PROFILES: Record<CoverageProfileKey, CoverageProfile> = {
         key: "VIP",
         active: true,
         payer: PAYERS.bupa,
+        payerPattern: /bupa|بوبا/i,
         planCode: "BUPA-VIP-GOLD",
         planName: "Bupa VIP Gold",
         planClass: "VIP",
+        networkCode: "VIP",
+        memberPrefix: "BP",
         copayPercent: 0,
         consultationCopayCap: null,
         coverageLimit: 1_000_000,
@@ -136,9 +159,12 @@ const PROFILES: Record<CoverageProfileKey, CoverageProfile> = {
         key: "STANDARD",
         active: true,
         payer: PAYERS.tawuniya,
+        payerPattern: /tawuniya|التعاونية/i,
         planCode: "TWN-STD",
         planName: "Tawuniya Standard",
         planClass: "B",
+        networkCode: "NW1",
+        memberPrefix: "TW",
         copayPercent: 20,
         consultationCopayCap: 100,
         coverageLimit: 250_000,
@@ -150,9 +176,12 @@ const PROFILES: Record<CoverageProfileKey, CoverageProfile> = {
         key: "LIMITED",
         active: true,
         payer: PAYERS.medgulf,
+        payerPattern: /medgulf|ميدغلف/i,
         planCode: "MDG-LTD",
         planName: "Medgulf Limited",
         planClass: "C",
+        networkCode: "NW3",
+        memberPrefix: "MG",
         copayPercent: 10,
         consultationCopayCap: null,
         coverageLimit: 50_000,
@@ -164,9 +193,12 @@ const PROFILES: Record<CoverageProfileKey, CoverageProfile> = {
         key: "INACTIVE",
         active: false,
         payer: PAYERS.unknown,
+        payerPattern: /^$/,
         planCode: "EXPIRED",
         planName: "Expired Policy",
         planClass: "N/A",
+        networkCode: null,
+        memberPrefix: "XX",
         copayPercent: 0,
         consultationCopayCap: null,
         coverageLimit: 0,
@@ -178,9 +210,12 @@ const PROFILES: Record<CoverageProfileKey, CoverageProfile> = {
         key: "DEFAULT",
         active: true,
         payer: PAYERS.rajhi,
+        payerPattern: /rajhi|الراجحي/i,
         planCode: "RJH-STD",
         planName: "Al Rajhi Standard",
         planClass: "B",
+        networkCode: "NW2",
+        memberPrefix: "RJ",
         copayPercent: 15,
         consultationCopayCap: null,
         coverageLimit: 150_000,
@@ -202,11 +237,29 @@ export function resolveSimulatorCoverageProfile(nationalId: string): CoveragePro
             return PROFILES.STANDARD;
         case "3":
             return PROFILES.LIMITED;
-        case "0":
+        case "9":
             return PROFILES.INACTIVE;
         default:
             return PROFILES.DEFAULT;
     }
+}
+
+/** Deterministic, realistic member / card ID: `<PAYER-PREFIX>-<8 digits>` derived from the ID number. */
+function simulatorMemberId(profile: CoverageProfile, nationalId: string): string {
+    const digest = createHash("sha256").update(`${profile.key}:${nationalId}`).digest();
+    const value = digest.readUInt32BE(0) % 100_000_000;
+    return `${profile.memberPrefix}-${String(value).padStart(8, "0")}`;
+}
+
+function matchCatalogPayer(profile: CoverageProfile, catalog: SimPayer[]): SimPayer | null {
+    if (!profile.active) {
+        return null;
+    }
+    return (
+        catalog.find(
+            (payer) => profile.payerPattern.test(payer.nameEn) || profile.payerPattern.test(payer.nameAr),
+        ) ?? null
+    );
 }
 
 /* ========================================================================== */
@@ -511,6 +564,14 @@ function validateRequestBundle(bundle: FhirBundle): ValidationOutcome {
         fail("required", "MISSING-DESTINATION", "MessageHeader.destination is required", "وجهة الرسالة مطلوبة", ["MessageHeader.destination"]);
     }
 
+    /* A discovery request carries only the patient identifier: no insurer, no Coverage. */
+    const eligibilityRequest =
+        eventCode === "eligibility-request" ? findResource(bundle, "CoverageEligibilityRequest") : undefined;
+    const isDiscovery =
+        eligibilityRequest !== undefined &&
+        eligibilityRequest.purpose.includes("discovery") &&
+        eligibilityRequest.insurer === undefined;
+
     const patient = findResource(bundle, "Patient");
     const needsPatient = eventCode !== "status-check";
     if (needsPatient) {
@@ -530,19 +591,23 @@ function validateRequestBundle(bundle: FhirBundle): ValidationOutcome {
                 );
             }
         }
-        if (findResource(bundle, "Coverage") === undefined) {
-            fail("required", "MISSING-COVERAGE", "Coverage resource is required", "بيانات التغطية التأمينية مطلوبة", ["Bundle.entry.resource.ofType(Coverage)"]);
+        if (!isDiscovery) {
+            if (findResource(bundle, "Coverage") === undefined) {
+                fail("required", "MISSING-COVERAGE", "Coverage resource is required", "بيانات التغطية التأمينية مطلوبة", ["Bundle.entry.resource.ofType(Coverage)"]);
+            }
         }
         if (findOrganizationByType(bundle, "prov") === undefined) {
             fail("required", "MISSING-PROVIDER", "Provider Organization is required", "بيانات المنشأة الصحية مطلوبة", ["Bundle.entry.resource.ofType(Organization)"]);
         }
-        if (findOrganizationByType(bundle, "ins") === undefined) {
-            fail("required", "MISSING-INSURER", "Insurer Organization is required", "بيانات شركة التأمين مطلوبة", ["Bundle.entry.resource.ofType(Organization)"]);
+        if (!isDiscovery) {
+            if (findOrganizationByType(bundle, "ins") === undefined) {
+                fail("required", "MISSING-INSURER", "Insurer Organization is required", "بيانات شركة التأمين مطلوبة", ["Bundle.entry.resource.ofType(Organization)"]);
+            }
         }
     }
 
     if (eventCode === "eligibility-request") {
-        if (findResource(bundle, "CoverageEligibilityRequest") === undefined) {
+        if (eligibilityRequest === undefined) {
             fail("required", "MISSING-ELIGIBILITY-REQUEST", "CoverageEligibilityRequest is required", "طلب التحقق من الأهلية مفقود", ["Bundle.entry.resource.ofType(CoverageEligibilityRequest)"]);
         }
     } else if (eventCode === "priorauth-request" || eventCode === "claim-request") {
@@ -611,9 +676,13 @@ function simInsurerOrganization(payer: SimPayer): FhirOrganization {
     return buildInsurerOrganization(payer);
 }
 
-function resolvePayer(profile: CoverageProfile, requestInsurer: FhirOrganization | undefined): SimPayer {
+function resolvePayer(
+    profile: CoverageProfile,
+    requestInsurer: FhirOrganization | undefined,
+    catalogPayer: SimPayer | null = null,
+): SimPayer {
     if (profile.active) {
-        return profile.payer;
+        return catalogPayer ?? profile.payer;
     }
     const license = requestInsurer?.identifier?.[0]?.value;
     if (requestInsurer !== undefined && license !== undefined && license !== "INS-DISCOVERY") {
@@ -629,6 +698,8 @@ function resolvePayer(profile: CoverageProfile, requestInsurer: FhirOrganization
 function buildEligibilityResponse(
     requestBundle: FhirBundle,
     profile: CoverageProfile,
+    nationalId: string,
+    catalog: SimPayer[],
     now: Date,
 ): FhirBundle {
     const requestHeader = findResource(requestBundle, "MessageHeader");
@@ -648,8 +719,14 @@ function buildEligibilityResponse(
         );
     }
 
-    const payer = resolvePayer(profile, findOrganizationByType(requestBundle, "ins"));
+    const discovery = request.purpose.includes("discovery");
+    const payer = resolvePayer(
+        profile,
+        findOrganizationByType(requestBundle, "ins"),
+        matchCatalogPayer(profile, catalog),
+    );
     const insurer = simInsurerOrganization(payer);
+    const memberId = profile.active ? simulatorMemberId(profile, nationalId) : null;
 
     const periodStart = profile.active
         ? toDateString(new Date(now.getTime() - 90 * 86_400_000))
@@ -661,6 +738,14 @@ function buildEligibilityResponse(
     const coverage: FhirCoverage = {
         resourceType: "Coverage",
         id: newId(),
+        ...(memberId !== null
+            ? {
+                identifier: [
+                    { use: "official" as const, system: NPHIES_SYSTEMS.memberIdentifier, value: memberId },
+                ],
+                subscriberId: memberId,
+            }
+            : {}),
         status: profile.active ? "active" : "cancelled",
         type: concept(NPHIES_SYSTEMS.coverageType, "EHCPOL", "extended healthcare"),
         beneficiary: request.patient,
@@ -678,6 +763,7 @@ function buildEligibilityResponse(
                 name: `Class ${profile.planClass}`,
             },
         ],
+        ...(profile.networkCode !== null ? { network: profile.networkCode } : {}),
     };
 
     const items: FhirEligibilityItem[] = [];
@@ -733,6 +819,12 @@ function buildEligibilityResponse(
         }
     }
 
+    const disposition = profile.active
+        ? "Policy Active"
+        : discovery
+            ? "No active insurance coverage found"
+            : "Policy Inactive / Expired";
+
     const response: FhirCoverageEligibilityResponse = {
         resourceType: "CoverageEligibilityResponse",
         id: newId(),
@@ -744,10 +836,20 @@ function buildEligibilityResponse(
         requestor: request.provider,
         request: resourceRef("CoverageEligibilityRequest", request.id),
         outcome: "complete",
-        disposition: profile.active ? "Policy Active" : "Policy Inactive / Expired",
+        disposition,
         insurer: resourceRef("Organization", insurer.id, insurer.name),
         insurance: [
             {
+                extension: [
+                    {
+                        url: MJDITAL_EXTENSIONS.siteEligibility,
+                        valueCodeableConcept: concept(
+                            NPHIES_SYSTEMS.siteEligibility,
+                            profile.active ? "eligible" : "not-eligible",
+                            profile.active ? "Eligible" : "Not Eligible",
+                        ),
+                    },
+                ],
                 coverage: resourceRef("Coverage", coverage.id),
                 inforce: profile.active,
                 benefitPeriod: { start: periodStart, end: periodEnd },
@@ -924,11 +1026,13 @@ export class NphiesSimulatorAdapter implements NphiesAdapter {
     private readonly latencyMs: number;
     private readonly queueDelayMs: number;
     private readonly clock: () => Date;
+    private readonly payerCatalog: SimulatorPayerCatalog | null;
 
     constructor(options: NphiesSimulatorOptions = {}) {
         this.latencyMs = options.latencyMs ?? DEFAULT_LATENCY_MS;
         this.queueDelayMs = options.queueDelayMs ?? DEFAULT_QUEUE_DELAY_MS;
         this.clock = options.now ?? (() => new Date());
+        this.payerCatalog = options.payerCatalog ?? null;
     }
 
     async send(bundle: FhirBundle, context: NphiesDispatchContext): Promise<FhirBundle> {
@@ -952,7 +1056,7 @@ export class NphiesSimulatorAdapter implements NphiesAdapter {
 
         switch (event) {
             case "eligibility-request":
-                return this.handleEligibility(bundle, now);
+                return this.handleEligibility(bundle, context, now);
             case "priorauth-request":
             case "claim-request":
                 return this.handleClaim(bundle, requestHeader, now);
@@ -961,11 +1065,26 @@ export class NphiesSimulatorAdapter implements NphiesAdapter {
         }
     }
 
-    private handleEligibility(bundle: FhirBundle, now: Date): FhirBundle {
+    /** The organization's own payers (tenant-scoped); never fails the simulated call. */
+    private async loadCatalog(organizationId: string): Promise<SimPayer[]> {
+        if (this.payerCatalog === null) {
+            return [];
+        }
+        try {
+            return await this.payerCatalog(organizationId);
+        } catch {
+            return [];
+        }
+    }
+
+    private async handleEligibility(
+        bundle: FhirBundle,
+        context: NphiesDispatchContext,
+        now: Date,
+    ): Promise<FhirBundle> {
         const patient = findResource(bundle, "Patient");
-        const profile = resolveSimulatorCoverageProfile(
-            patient !== undefined ? (getPatientIdentifierValue(patient) ?? "") : "",
-        );
+        const nationalId = patient !== undefined ? (getPatientIdentifierValue(patient) ?? "") : "";
+        const profile = resolveSimulatorCoverageProfile(nationalId);
         if (profile === null) {
             return buildOperationOutcomeBundle(
                 [
@@ -980,7 +1099,8 @@ export class NphiesSimulatorAdapter implements NphiesAdapter {
                 { now },
             );
         }
-        return buildEligibilityResponse(bundle, profile, now);
+        const catalog = profile.active ? await this.loadCatalog(context.organizationId) : [];
+        return buildEligibilityResponse(bundle, profile, nationalId, catalog, now);
     }
 
     private handleClaim(bundle: FhirBundle, requestHeader: FhirMessageHeader, now: Date): FhirBundle {

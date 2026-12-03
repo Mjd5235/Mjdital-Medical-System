@@ -2,7 +2,7 @@
 "use client";
 
 import Link from "next/link";
-import { useSearchParams } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useDeferredValue, useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
     Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, Copy, Info,
@@ -58,7 +58,8 @@ const en = {
     upTo: "up to",
     fixed: "Fixed",
     sar: "SAR",
-    notConfigured: "Rules not configured",
+    dynamicNphies: "Dynamic via NPHIES",
+    noLocalOverride: "No local override",
     preServices: "Approval required for services only",
     preConsult: "Pre-approval required for consultation",
     preBoth: "Pre-approval for consultation & services",
@@ -69,7 +70,7 @@ const en = {
     createTitle: "Create New Insurance Class",
     duplicateTitle: "Duplicate Insurance Class",
     rulesTitle: "Coverage Rules",
-    createSubtitle: "Connect a class to a payer and define patient cost sharing.",
+    createSubtitle: "Connect a class to a payer and define coverage rules.",
     copySuffix: " (Copy)",
     details: "Class Details",
     payer: "Insurance Payer",
@@ -80,6 +81,7 @@ const en = {
     network: "NPHIES Network Code (Required)",
     networkHelp: "Exact network code returned by NPHIES eligibility response (e.g., VIP, NW1, NW2)",
     copaySettings: "Co-pay Settings",
+    copayHelper: "Optional fallback: Co-pay is fetched automatically from NPHIES eligibility response. Set values here only as a local fallback/override.",
     percentage: "Percentage %",
     fixedAmount: "Fixed Amount SAR",
     defaultCopay: "Default Co-pay (%)",
@@ -104,7 +106,6 @@ const en = {
     errNetwork: "Use letters, digits, spaces, . _ -",
     errNetworkRequired: "Enter the NPHIES network code.",
     errNetworkDuplicate: "This NPHIES network code is already assigned to another class for this insurer. NPHIES eligibility responses return network codes such as NW2, so a duplicate makes rule matching ambiguous.",
-    gatedNote: "Enter the co-pay rule before this class can be accepted at the center. It will be switched to Covered when you save.",
     errCopay: "Enter a valid co-pay value.",
     errMax: "Enter an amount greater than 0.",
     deleteTitle: "Delete this class?",
@@ -132,7 +133,6 @@ const en = {
         PAYER_NOT_FOUND: "The selected payer was not found.",
         NETWORK_REQUIRED: "Enter the NPHIES network code.",
         DUPLICATE_NETWORK_CODE: "This NPHIES network code is already assigned to another class for this insurer. NPHIES eligibility responses return network codes such as NW2, so a duplicate makes rule matching ambiguous.",
-        RULES_NOT_CONFIGURED: "Set the co-pay rules before this class can be accepted at the center.",
         STANDARD_CLASS: "Standard classes cannot be deleted. Turn them off instead.",
         POLICY_IN_USE: "This class is assigned to patients. Deactivate it instead.",
         POLICY_HAS_PRICES: "This class has contract prices. Remove them or deactivate it.",
@@ -173,7 +173,8 @@ const ar: Messages = {
     upTo: "بحد أقصى",
     fixed: "مبلغ ثابت",
     sar: "ر.س",
-    notConfigured: "القواعد غير مُعدّة",
+    dynamicNphies: "ديناميكي عبر نفيس",
+    noLocalOverride: "بدون تجاوز محلي",
     preServices: "الموافقة مطلوبة للخدمات فقط",
     preConsult: "موافقة مسبقة للكشفية",
     preBoth: "موافقة مسبقة للكشفية والخدمات",
@@ -184,7 +185,7 @@ const ar: Messages = {
     createTitle: "إنشاء فئة تأمين جديدة",
     duplicateTitle: "نسخ فئة التأمين",
     rulesTitle: "قواعد التغطية",
-    createSubtitle: "اربط الفئة بشركة تأمين وحدّد مشاركة المريض في التكلفة.",
+    createSubtitle: "اربط الفئة بشركة تأمين وحدّد قواعد التغطية.",
     copySuffix: " (نسخة)",
     details: "بيانات الفئة",
     payer: "شركة التأمين",
@@ -195,6 +196,7 @@ const ar: Messages = {
     network: "رمز شبكة نفيس (إلزامي)",
     networkHelp: "رمز الشبكة كما يرد تمامًا في استجابة الأهلية من نفيس (مثل VIP وNW1 وNW2)",
     copaySettings: "إعدادات التحمل",
+    copayHelper: "اختياري: تُجلب نسبة التحمل تلقائيًا من استجابة الأهلية في نفيس. حدّد القيم هنا فقط كقيمة احتياطية / تجاوز محلي.",
     percentage: "نسبة مئوية %",
     fixedAmount: "مبلغ ثابت ر.س",
     defaultCopay: "نسبة التحمل (%)",
@@ -219,7 +221,6 @@ const ar: Messages = {
     errNetwork: "استخدم أحرفًا وأرقامًا ومسافات و . _ -",
     errNetworkRequired: "أدخل رمز شبكة نفيس.",
     errNetworkDuplicate: "رمز شبكة نفيس هذا مستخدم بالفعل في فئة أخرى لهذه الشركة. ترجع استجابات الأهلية من نفيس رموز شبكات مثل NW2، والتكرار يجعل مطابقة القواعد غير واضحة.",
-    gatedNote: "أدخل قاعدة التحمل قبل قبول هذه الفئة في المركز. ستتحول إلى «مغطاة» عند الحفظ.",
     errCopay: "أدخل قيمة تحمل صحيحة.",
     errMax: "أدخل مبلغًا أكبر من 0.",
     deleteTitle: "حذف هذه الفئة؟",
@@ -247,7 +248,6 @@ const ar: Messages = {
         PAYER_NOT_FOUND: "لم يتم العثور على شركة التأمين.",
         NETWORK_REQUIRED: "أدخل رمز شبكة نفيس.",
         DUPLICATE_NETWORK_CODE: "رمز شبكة نفيس هذا مستخدم بالفعل في فئة أخرى لهذه الشركة. ترجع استجابات الأهلية من نفيس رموز شبكات مثل NW2، والتكرار يجعل مطابقة القواعد غير واضحة.",
-        RULES_NOT_CONFIGURED: "حدّد قواعد التحمل قبل قبول هذه الفئة في المركز.",
         STANDARD_CLASS: "لا يمكن حذف الفئات القياسية. أوقفها بدلًا من ذلك.",
         POLICY_IN_USE: "الفئة مرتبطة بمرضى. أوقفها بدلًا من حذفها.",
         POLICY_HAS_PRICES: "للفئة أسعار تعاقدية. احذف الأسعار أو أوقف الفئة.",
@@ -332,19 +332,20 @@ function cleanDecimal(value: string): string {
     return rest.length ? `${whole.slice(0, 10)}.${rest.join("").slice(0, 2)}` : whole.slice(0, 10);
 }
 
+/** Only used when a local co-pay override exists (`row.rulesConfigured`). */
 function copayLabel(row: PolicyRow, t: Messages): string {
     if (row.copayType === "FIXED_AMOUNT") return `${t.fixed} ${row.copayValue} ${t.sar}`;
     if (Number(row.copayValue) === 0) return `0% (${t.fullCover})`;
     return row.maxPatientShare ? `${row.copayValue}% ${t.upTo} ${row.maxPatientShare} ${t.sar}` : `${row.copayValue}%`;
 }
 
-/** Rows of the same payer ranked above a standard tier (VIP > NW1 > NW2 > NW3). Tiers without co-pay rules are never auto-enabled. */
+/** Rows of the same payer ranked above a standard tier (VIP > NW1 > NW2 > NW3). Co-pay is dynamic via NPHIES, so every higher tier qualifies. */
 function higherTierRows(rows: PolicyRow[], row: PolicyRow): PolicyRow[] {
     const index = row.standardTier ? TIER_ORDER.indexOf(row.standardTier) : -1;
     if (index <= 0) return [];
     const above = TIER_ORDER.slice(0, index);
     return rows.filter(
-        (item) => item.providerId === row.providerId && item.rulesConfigured && item.standardTier !== null && above.includes(item.standardTier),
+        (item) => item.providerId === row.providerId && item.standardTier !== null && above.includes(item.standardTier),
     );
 }
 
@@ -369,6 +370,41 @@ function once<T>(task: () => Promise<T>): () => Promise<T> {
 }
 
 /* ------------------------------------------------------------------ */
+/* cross-page sync: in-flight mutations survive client-side navigation */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Server calls keep running after the user navigates away. The payers page (which loads its cards on mount)
+ * waits on this shared counter, so it can never read a half-applied toggle sequence (e.g. "4 of 4" after the
+ * user already switched NW3 off). The same helper exists in the payers page.
+ */
+type InsuranceSync = { inflight: number; idle: Promise<void>; release: () => void };
+type SyncWindow = Window & { __mjdInsuranceSync?: InsuranceSync };
+
+function insuranceSync(): InsuranceSync {
+    const w = window as SyncWindow;
+    return (w.__mjdInsuranceSync ??= { inflight: 0, idle: Promise.resolve(), release: () => undefined });
+}
+
+function beginInsuranceSync(): void {
+    const sync = insuranceSync();
+    if (sync.inflight === 0) sync.idle = new Promise<void>((resolve) => { sync.release = resolve; });
+    sync.inflight += 1;
+}
+
+function endInsuranceSync(): number {
+    const sync = insuranceSync();
+    sync.inflight = Math.max(0, sync.inflight - 1);
+    if (sync.inflight === 0) sync.release();
+    return sync.inflight;
+}
+
+async function waitForInsuranceSync(): Promise<void> {
+    const sync = (window as SyncWindow).__mjdInsuranceSync;
+    while (sync && sync.inflight > 0) await sync.idle;
+}
+
+/* ------------------------------------------------------------------ */
 /* optimistic store: confirmed rows + pending operations               */
 /* ------------------------------------------------------------------ */
 
@@ -389,25 +425,35 @@ function upsert<T extends { id: string }>(list: T[], id: string, row: T | null):
     return exists ? list.map((item) => (item.id === id ? row : item)) : [row, ...list];
 }
 
-function useOptimisticRows<T extends { id: string }>() {
+/**
+ * `onSettled` runs once the LAST in-flight mutation has finished (success or failure), so the Next.js client
+ * Router Cache is refreshed with the final state and never with an intermediate one.
+ */
+function useOptimisticRows<T extends { id: string }>(onSettled?: () => void) {
     const [base, setBase] = useState<T[]>([]);
     const [operations, setOperations] = useState<Operation<T>[]>([]);
     const sequence = useRef(0);
     const chains = useRef(new Map<string, Promise<void>>());
     const failedCreates = useRef(new Set<string>());
+    const settledRef = useRef(onSettled);
+
+    useEffect(() => { settledRef.current = onSettled; });
 
     const rows = useMemo(
         () => operations.reduce((list, op) => upsert(list, op.id, op.apply(list.find((r) => r.id === op.id) ?? null)), base),
         [base, operations],
     );
 
-    // The UI updates now; server calls for the same row run strictly in order.
+    // The UI updates now; server calls for the same row run strictly in order (per-row sequential queue),
+    // so a rapid ON -> OFF can never reach the database out of order or let a stale response win.
     const mutate = useCallback(({ id, apply, run, onFail, isCreate }: Mutation<T>) => {
         const key = ++sequence.current;
+        beginInsuranceSync();
         setOperations((current) => [...current, { key, id, apply }]);
 
         const task = async () => {
             let failure: Failure | null = null;
+            let remaining = 0;
             try {
                 if (failedCreates.current.has(id)) return;
                 const outcome = await run();
@@ -418,11 +464,13 @@ function useOptimisticRows<T extends { id: string }>() {
             } finally {
                 // Dropping the operation is the rollback when the server rejected it.
                 setOperations((current) => current.filter((op) => op.key !== key));
+                remaining = endInsuranceSync();
             }
             if (failure) {
                 if (isCreate) failedCreates.current.add(id);
                 onFail(failure);
             }
+            if (remaining === 0) settledRef.current?.();
         };
 
         chains.current.set(id, (chains.current.get(id) ?? Promise.resolve()).then(task));
@@ -670,9 +718,9 @@ function initialForm(mode: FormMode, source: PolicyRow | null, providerId: strin
         policyNumber: copy ? "" : source?.policyNumber ?? "",
         networkName: source?.networkName ?? "",
         copayType: source?.copayType ?? "PERCENTAGE",
-        // Auto-seeded classes must be reviewed: the co-pay starts empty until the admin enters it.
+        // Co-pay is an optional local override: it stays empty unless a local value was saved before.
         copayValue: source && source.rulesConfigured ? source.copayValue : "",
-        maxPatientShare: source?.maxPatientShare ?? "",
+        maxPatientShare: source && source.rulesConfigured ? source.maxPatientShare ?? "" : "",
         isActive: copy ? false : source?.isActive ?? true,
         preApprovalConsultation: source?.preApprovalConsultation ?? false,
         preApprovalServices: source?.preApprovalServices ?? true,
@@ -681,14 +729,12 @@ function initialForm(mode: FormMode, source: PolicyRow | null, providerId: strin
 }
 
 function ClassModal({
-    mode, source, draft, serverErrors, gated, defaultProviderId, lockPayer, providers, clinics, rows, t, isRtl, onClosed, onSubmit,
+    mode, source, draft, serverErrors, defaultProviderId, lockPayer, providers, clinics, rows, t, isRtl, onClosed, onSubmit,
 }: {
     mode: FormMode;
     source: PolicyRow | null;
     draft?: PolicyInput;
     serverErrors?: FormErrors;
-    /** Opened from the toggle of a class whose rules are not configured: saving also switches the class on. */
-    gated: boolean;
     defaultProviderId: string;
     lockPayer: boolean;
     providers: PolicyProviderOption[];
@@ -704,7 +750,6 @@ function ClassModal({
         const value = initialForm(mode, source, defaultProviderId, t);
         // New classes under a non-operational payer start inactive.
         if (mode === "create" && providers.some((p) => p.id === value.providerId && !p.isOperational)) value.isActive = false;
-        if (gated && mode === "edit") value.isActive = true;
         return value;
     });
     const [errors, setErrors] = useState<FormErrors>(serverErrors ?? {});
@@ -716,6 +761,7 @@ function ClassModal({
 
     const provider = providers.find((p) => p.id === form.providerId);
     const isPercentage = form.copayType === "PERCENTAGE";
+    const hasCopayValue = form.copayValue.trim() !== "";
     const name = (item: { nameEn: string; nameAr: string }) => (isRtl ? item.nameAr || item.nameEn : item.nameEn);
     const shownClinics = clinics.filter((c) => c.isActive || form.excludedClinicIds.includes(c.id));
     const duplicate =
@@ -740,13 +786,16 @@ function ClassModal({
 
     function submit(event: FormEvent, close: () => void) {
         event.preventDefault();
+        const copayValue = form.copayValue.trim();
         const value: PolicyInput = {
             ...form,
             nameEn: form.nameEn.trim().replace(/\s+/g, " "),
             nameAr: form.nameAr.trim(),
             policyNumber: form.policyNumber.trim(),
             networkName: form.networkName.trim(),
-            maxPatientShare: isPercentage ? form.maxPatientShare : "",
+            copayValue,
+            // A cap only applies next to a percentage; without a local co-pay it is dropped.
+            maxPatientShare: isPercentage && copayValue ? form.maxPatientShare.trim() : "",
         };
         const next: FormErrors = {};
         const amount = /^\d{1,10}(\.\d{1,2})?$/;
@@ -758,7 +807,8 @@ function ClassModal({
         else if (!/^[\p{L}\p{N}][\p{L}\p{M}\p{N}\s._-]{0,39}$/u.test(value.networkName)) next.networkName = t.errNetwork;
         else if (networkDuplicate) next.networkName = t.errNetworkDuplicate;
         const detailsInvalid = Object.keys(next).length > 0;
-        if (!amount.test(value.copayValue) || (isPercentage && Number(value.copayValue) > 100)) next.copayValue = t.errCopay;
+        // Co-pay is optional: only validate it when something was entered.
+        if (value.copayValue && (!amount.test(value.copayValue) || (isPercentage && Number(value.copayValue) > 100))) next.copayValue = t.errCopay;
         if (value.maxPatientShare && (!amount.test(value.maxPatientShare) || Number(value.maxPatientShare) <= 0)) next.maxPatientShare = t.errMax;
         const wasActive = mode === "edit" && Boolean(source?.isActive);
         if (value.isActive && !wasActive && provider && !provider.isOperational) next.isActive = t.codes.PAYER_INACTIVE;
@@ -778,11 +828,6 @@ function ClassModal({
             {(close) => (
                 <form noValidate onSubmit={(event) => submit(event, close)}>
                     <div className="max-h-[calc(100dvh-250px)] divide-y divide-slate-200 overflow-y-auto border-t border-slate-200 px-6 dark:divide-slate-800 dark:border-slate-800 sm:px-8">
-                        {gated && (
-                            <p role="status" className="flex items-start gap-2 py-4 text-sm font-medium text-amber-600 dark:text-amber-400">
-                                <Info className="mt-0.5 h-4 w-4 shrink-0" />{t.gatedNote}
-                            </p>
-                        )}
                         <div className="py-5">
                             <button type="button" aria-expanded={showDetails} onClick={() => setShowDetails((v) => !v)} className="flex w-full items-center justify-between text-base font-bold">
                                 {t.details}
@@ -819,7 +864,10 @@ function ClassModal({
                         </div>
 
                         <div className="py-5">
-                            <h3 className={sectionTitle}>{t.copaySettings}</h3>
+                            <h3 className={sectionTitle}>
+                                {t.copaySettings}
+                                <span className="ms-2 text-xs font-normal text-slate-500">{t.optional}</span>
+                            </h3>
                             <div role="radiogroup" aria-label={t.copaySettings} className="mb-4 grid grid-cols-2 gap-3">
                                 {([["PERCENTAGE", t.percentage], ["FIXED_AMOUNT", t.fixedAmount]] as const).map(([value, label]) => (
                                     <button key={value} type="button" role="radio" aria-checked={form.copayType === value}
@@ -830,18 +878,22 @@ function ClassModal({
                                 ))}
                             </div>
                             <div className="grid gap-4 sm:grid-cols-2">
-                                <Field label={isPercentage ? t.defaultCopay : t.fixedCopay} error={errors.copayValue}>
+                                <Field label={isPercentage ? t.defaultCopay : t.fixedCopay} hint={t.optional} error={errors.copayValue}>
                                     <input dir="ltr" inputMode="decimal" value={form.copayValue} placeholder={isPercentage ? "20" : "50"} aria-invalid={Boolean(errors.copayValue)} onChange={(e) => set("copayValue", cleanDecimal(e.target.value))} className={inputClass} />
                                 </Field>
                                 {isPercentage && (
                                     <Field label={t.maxCopay} hint={t.optional} error={errors.maxPatientShare}>
-                                        <input dir="ltr" inputMode="decimal" value={form.maxPatientShare} placeholder="75" aria-invalid={Boolean(errors.maxPatientShare)} onChange={(e) => set("maxPatientShare", cleanDecimal(e.target.value))} className={inputClass} />
+                                        <input dir="ltr" inputMode="decimal" disabled={!hasCopayValue} value={hasCopayValue ? form.maxPatientShare : ""} placeholder="75" aria-invalid={Boolean(errors.maxPatientShare)} onChange={(e) => set("maxPatientShare", cleanDecimal(e.target.value))} className={inputClass} />
                                     </Field>
                                 )}
                             </div>
-                            {isPercentage && Number(form.maxPatientShare) > 0 && (
+                            {isPercentage && hasCopayValue && Number(form.maxPatientShare) > 0 && (
                                 <p className="mt-3 text-sm text-teal-600 dark:text-teal-300">{t.capped(form.maxPatientShare)}</p>
                             )}
+                            <p className="mt-3 flex items-start gap-2 text-xs text-slate-500 dark:text-slate-400">
+                                <Info className="mt-0.5 h-4 w-4 shrink-0 text-teal-600 dark:text-teal-400" />
+                                {t.copayHelper}
+                            </p>
                         </div>
 
                         <div className="py-5">
@@ -906,16 +958,20 @@ function ClassModal({
 /* ------------------------------------------------------------------ */
 
 type ModalState =
-    | { type: "form"; mode: FormMode; id: string | null; draft?: PolicyInput; errors?: FormErrors; gated?: boolean; nonce: number }
+    | { type: "form"; mode: FormMode; id: string | null; draft?: PolicyInput; errors?: FormErrors; nonce: number }
     | { type: "delete"; id: string; nonce: number }
     | null;
 type Toast = { id: number; kind: "success" | "error"; message: string };
 type StatusFilter = "ALL" | "ACTIVE" | "INACTIVE";
 
 function PoliciesView({ initialLocale }: { initialLocale: Locale }) {
+    const router = useRouter();
     const [locale, setLocale] = useState<Locale>(initialLocale);
     const [sidebarOpen, setSidebarOpen] = useState(false);
-    const { rows, setBase, mutate } = useOptimisticRows<PolicyRow>();
+    // After the last queued mutation settles, refresh in the background so the client Router Cache
+    // (and the payers page cards, "x of y classes active") reflect the final server state.
+    const { rows, setBase, mutate } = useOptimisticRows<PolicyRow>(() => router.refresh());
+    const rowsRef = useRef<PolicyRow[]>([]);
     const [providers, setProviders] = useState<PolicyProviderOption[]>([]);
     const [clinics, setClinics] = useState<PolicyClinicOption[]>([]);
     const [loading, setLoading] = useState(true);
@@ -929,6 +985,8 @@ function PoliciesView({ initialLocale }: { initialLocale: Locale }) {
     const [toasts, setToasts] = useState<Toast[]>([]);
     const sequence = useRef(0);
     const searchParams = useSearchParams();
+
+    rowsRef.current = rows;
 
     const t = locale === "ar" ? ar : en;
     const isRtl = locale === "ar";
@@ -964,6 +1022,8 @@ function PoliciesView({ initialLocale }: { initialLocale: Locale }) {
         setLoading(true);
         setLoadError(false);
         try {
+            // Never read while another mutation sequence (possibly started on the payers page) is still in flight.
+            await waitForInsuranceSync();
             const result = await getPoliciesAction();
             if (result.success && result.data) {
                 setBase(result.data.policies);
@@ -1032,6 +1092,8 @@ function PoliciesView({ initialLocale }: { initialLocale: Locale }) {
         const id = editing ? source.id : newId();
         const reopenErrors = (failure: Failure): FormErrors | undefined =>
             failure.code === "DUPLICATE_NETWORK_CODE" ? { networkName: t.errNetworkDuplicate } : undefined;
+        // Co-pay is an optional local override: empty means "dynamic via NPHIES".
+        const hasCopay = input.copayValue.trim() !== "";
         const build = (previous: PolicyRow | null): PolicyRow => ({
             id,
             providerId: previous?.providerId ?? input.providerId,
@@ -1040,10 +1102,10 @@ function PoliciesView({ initialLocale }: { initialLocale: Locale }) {
             policyNumber: input.policyNumber || null,
             networkName: input.networkName || null,
             standardTier: previous?.standardTier ?? null,
-            rulesConfigured: true,
+            rulesConfigured: hasCopay,
             copayType: input.copayType,
-            copayValue: String(Number(input.copayValue)),
-            maxPatientShare: input.maxPatientShare ? String(Number(input.maxPatientShare)) : null,
+            copayValue: hasCopay ? String(Number(input.copayValue)) : "0",
+            maxPatientShare: hasCopay && input.copayType === "PERCENTAGE" && input.maxPatientShare ? String(Number(input.maxPatientShare)) : null,
             isActive: input.isActive,
             preApprovalConsultation: input.preApprovalConsultation,
             preApprovalServices: input.preApprovalServices,
@@ -1053,7 +1115,8 @@ function PoliciesView({ initialLocale }: { initialLocale: Locale }) {
         });
 
         if (editing) {
-            const higher = input.isActive ? higherTierRows(rows, source).filter((item) => !item.isActive) : [];
+            const latest = rowsRef.current.find((item) => item.id === source.id) ?? source;
+            const higher = input.isActive ? higherTierRows(rowsRef.current, latest).filter((item) => !item.isActive) : [];
             const request = once(() => updatePolicyAction({ ...input, policyId: id }));
             const hint = linkHigherTiers(higher, request);
             commit(t.updated, {
@@ -1081,18 +1144,18 @@ function PoliciesView({ initialLocale }: { initialLocale: Locale }) {
         }, { reopen: (failure) => ({ type: "form", mode: "create", id: null, draft: input, errors: reopenErrors(failure), nonce: nonce() }) });
     }
 
-    function toggle(row: PolicyRow) {
+    function toggle(clicked: PolicyRow) {
+        // Always decide from the freshest optimistic row, so two rapid clicks (ON then OFF) never compute the same target state.
+        const row = rowsRef.current.find((item) => item.id === clicked.id) ?? clicked;
         const next = !row.isActive;
         if (next && !providers.find((p) => p.id === row.providerId)?.isOperational) {
             return void notify("error", t.codes.PAYER_INACTIVE!);
         }
-        // A class without co-pay rules can never become Covered directly: the coverage rules form opens first.
-        if (next && !row.rulesConfigured) {
-            setModal({ type: "form", mode: "edit", id: row.id, gated: true, nonce: nonce() });
-            return;
-        }
 
-        const higher = next ? higherTierRows(rows, row).filter((item) => !item.isActive) : [];
+        // No co-pay gate: the class switches immediately (optimistically) even without a local co-pay override.
+        const higher = next ? higherTierRows(rowsRef.current, row).filter((item) => !item.isActive) : [];
+        // The server call is queued behind any in-flight request for this row (see useOptimisticRows),
+        // so requests for the same class reach the database strictly in click order.
         const request = once(() => setPolicyActiveStatusAction(row.id, next));
         const hint = linkHigherTiers(higher, request);
 
@@ -1276,16 +1339,19 @@ function PoliciesView({ initialLocale }: { initialLocale: Locale }) {
                                                                     </div>
                                                                 </td>
                                                                 <td className="px-5 py-5 text-sm font-medium">
-                                                                    {row.rulesConfigured ? copayLabel(row, t) : <span className={`${badge} bg-amber-500/10 text-amber-600 dark:text-amber-400`}>{t.notConfigured}</span>}
+                                                                    {row.rulesConfigured ? (
+                                                                        copayLabel(row, t)
+                                                                    ) : (
+                                                                        <div className="flex flex-col items-start gap-1">
+                                                                            <span className={`${badge} bg-teal-500/10 text-teal-700 dark:text-teal-300`}>{t.dynamicNphies}</span>
+                                                                            <span className="text-xs font-normal text-slate-500 dark:text-slate-400">{t.noLocalOverride}</span>
+                                                                        </div>
+                                                                    )}
                                                                 </td>
                                                                 <td className="px-5 py-5">
-                                                                    {row.rulesConfigured ? (
-                                                                        <span className={`${badge} ${amber ? "bg-amber-500/10 text-amber-600 dark:text-amber-400" : row.preApprovalServices ? "bg-teal-500/10 text-teal-700 dark:text-teal-300" : "bg-slate-500/10 text-slate-500"}`}>
-                                                                            {amber ? (row.preApprovalServices ? t.preBoth : t.preConsult) : row.preApprovalServices ? t.preServices : t.preNone}
-                                                                        </span>
-                                                                    ) : (
-                                                                        <span className={`${badge} bg-slate-500/10 text-slate-500`}>{t.notConfigured}</span>
-                                                                    )}
+                                                                    <span className={`${badge} ${amber ? "bg-amber-500/10 text-amber-600 dark:text-amber-400" : row.preApprovalServices ? "bg-teal-500/10 text-teal-700 dark:text-teal-300" : "bg-slate-500/10 text-slate-500"}`}>
+                                                                        {amber ? (row.preApprovalServices ? t.preBoth : t.preConsult) : row.preApprovalServices ? t.preServices : t.preNone}
+                                                                    </span>
                                                                 </td>
                                                                 <td className="px-5 py-5">
                                                                     {row.excludedClinicIds.length ? (
@@ -1342,7 +1408,7 @@ function PoliciesView({ initialLocale }: { initialLocale: Locale }) {
             </div>
 
             {modal?.type === "form" && (modal.mode === "create" || target) && (
-                <ClassModal key={modal.nonce} mode={modal.mode} source={target} draft={modal.draft} serverErrors={modal.errors} gated={modal.gated === true}
+                <ClassModal key={modal.nonce} mode={modal.mode} source={target} draft={modal.draft} serverErrors={modal.errors}
                     defaultProviderId={payerFilter === "ALL" ? "" : payerFilter}
                     lockPayer={selected !== null}
                     providers={providers} clinics={clinics} rows={rows} t={t} isRtl={isRtl}

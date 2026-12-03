@@ -2,6 +2,7 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useCallback, useDeferredValue, useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
     AlertTriangle, ArrowRight, CheckCircle2, ChevronLeft, ChevronRight, CircleAlert, Download,
@@ -18,6 +19,7 @@ import {
 
 const PAGE_SIZE = 8;
 const STANDARD_CLASS_COUNT = 4;
+const RENEWAL_ALERT_DAYS = 30;
 
 /* ------------------------------------------------------------------ */
 /* messages                                                            */
@@ -34,6 +36,7 @@ const en = {
     importing: "Importing…",
     imported: (n: number) => `${n} companies imported as inactive.`,
     providerCode: "Provider Code",
+    providerCodeHelp: "NPHIES identifies your facility by its unified NPHIES facility license / CHID. A payer's internal provider code is only for administrative and financial reconciliation.",
     expiry: "Contract Expiry",
     classes: (a: number, b: number) => `${a} of ${b} classes active`,
     noClasses: "No classes yet",
@@ -43,13 +46,16 @@ const en = {
     activate: "Activate",
     settings: "Contract settings",
     contractTitle: "Contract Settings",
-    contractSubtitle: "Contract Activation & Edit",
+    contractSubtitle: "Optional contract details",
     payerCode: "Official NPHIES Payer Code",
     verified: "NPHIES Directory Match",
     custom: "Custom Payer ID",
     expiryDate: "Contract Expiry Date",
+    expiryHelp: "NPHIES enforces live eligibility and coverage on its side. This date is only an administrative reminder, with a renewal alert 30 days ahead.",
+    clearDate: "Clear date",
     autoSuspend: "Auto-suspend patient intake after contract expiry",
     autoSuspendHelp: "When enabled, the company is marked suspended for new intake after the contract end date.",
+    autoSuspendNeedsDate: "Applies only when a contract expiry date is set. Without a date, the company is never suspended.",
     optional: "Optional",
     expiresIn: (n: number) => (n === 0 ? "Contract expires today" : `Contract expires in ${n} days`),
     expiredAgo: (n: number) => `Contract expired ${n} days ago`,
@@ -72,16 +78,16 @@ const en = {
     errNphies: "Use 2–40 letters, digits, dots, dashes or underscores.",
     errNphiesTaken: "This NPHIES Payer ID is already registered.",
     errTax: "Enter 15 digits starting and ending with 3.",
-    errProvider: "Use 2–40 letters, digits, . _ / -",
-    errExpiry: "Enter the contract expiry date.",
-    errExpired: "This contract has expired. Extend the date or turn off auto-suspend.",
+    errProvider: "Use 2–40 letters, digits, . _ / - or leave it empty.",
+    errExpiry: "Enter a complete, valid date or leave it empty.",
+    errExpired: "This date has passed. Extend or clear it, or turn off auto-suspend.",
     deleteTitle: "Delete this company?",
     deleteBody: (name: string) => `“${name}” will be permanently removed.`,
-    created: "Company added. Open its settings to activate it.",
+    created: "Company added. Activate it from its card.",
     updated: "Company updated.",
-    contractSaved: "Contract saved and company activated. Standard classes were added.",
+    contractSaved: "Contract saved and company activated.",
     contractUpdated: "Contract settings saved.",
-    activated: "Company activated. Standard classes were added.",
+    activated: "Company activated. Set up its classes in Manage Classes.",
     deactivated: "Company deactivated. Its classes are now off.",
     deleted: "Company deleted.",
     failed: "The operation failed and was reverted.",
@@ -94,8 +100,9 @@ const en = {
         UNAUTHORIZED: "Your session has expired. Sign in and try again.",
         RECORD_NOT_FOUND: "The company no longer exists. Refresh the page.",
         DUPLICATE_RECORD: "A company with the same name, NPHIES ID or tax number already exists.",
-        CONTRACT_REQUIRED: "Complete the contract settings before activating.",
-        CONTRACT_EXPIRED: "This contract has expired. Extend the expiry date first.",
+        CONTRACT_EXPIRED: "This contract has expired. Open Contract Settings to extend or clear the date, or turn off auto-suspend.",
+        INVALID_PROVIDER_CODE: "Enter a valid provider code or leave it empty.",
+        INVALID_EXPIRY: "Enter a valid contract expiry date or leave it empty.",
         NPHIES_REQUIRED: "Add the NPHIES Payer ID before activating.",
         HAS_PATIENTS: "This company has patients. Deactivate it instead.",
         HAS_CLASSES: "Delete this company's classes first.",
@@ -117,6 +124,7 @@ const ar: Messages = {
     importing: "جارٍ الاستيراد…",
     imported: (n) => `تم استيراد ${n} شركة بحالة غير نشطة.`,
     providerCode: "رمز مقدم الخدمة",
+    providerCodeHelp: "تتعرّف منصة نفيس على منشأتك عبر ترخيص المنشأة الموحد في نفيس / معرّف CHID. أما رمز مقدم الخدمة الداخلي لدى شركة التأمين فهو للمطابقة الإدارية والمالية فقط.",
     expiry: "انتهاء العقد",
     classes: (a, b) => `${a} من ${b} فئات نشطة`,
     noClasses: "لا توجد فئات",
@@ -126,13 +134,16 @@ const ar: Messages = {
     activate: "تفعيل",
     settings: "إعدادات العقد",
     contractTitle: "إعدادات العقد",
-    contractSubtitle: "تفعيل العقد وتعديله",
+    contractSubtitle: "بيانات العقد الاختيارية",
     payerCode: "رمز نفيس الرسمي للجهة الدافعة",
     verified: "مطابق لدليل نفيس",
     custom: "معرّف مخصص",
     expiryDate: "تاريخ انتهاء العقد",
+    expiryHelp: "تطبّق منصة نفيس التحقق الفوري من الأهلية والتغطية من جانبها. هذا التاريخ تذكير إداري فقط، مع تنبيه للتجديد قبل 30 يومًا.",
+    clearDate: "مسح التاريخ",
     autoSuspend: "إيقاف استقبال المرضى تلقائيًا بعد انتهاء العقد",
     autoSuspendHelp: "عند التفعيل تُعد الشركة موقوفة للاستقبال الجديد بعد تاريخ انتهاء العقد.",
+    autoSuspendNeedsDate: "يُطبّق فقط عند تحديد تاريخ انتهاء للعقد. بدون تاريخ لا تُوقف الشركة أبدًا.",
     optional: "اختياري",
     expiresIn: (n) => (n === 0 ? "ينتهي العقد اليوم" : `ينتهي العقد خلال ${n} يومًا`),
     expiredAgo: (n) => `انتهى العقد منذ ${n} يومًا`,
@@ -155,16 +166,16 @@ const ar: Messages = {
     errNphies: "استخدم من 2 إلى 40 حرفًا أو رقمًا أو نقطة أو شرطة.",
     errNphiesTaken: "معرّف نفيس مسجل مسبقًا.",
     errTax: "أدخل 15 رقمًا تبدأ وتنتهي بالرقم 3.",
-    errProvider: "استخدم من 2 إلى 40 حرفًا أو رقمًا أو . _ / -",
-    errExpiry: "أدخل تاريخ انتهاء العقد.",
-    errExpired: "العقد منتهٍ. مدّد التاريخ أو أوقف الإيقاف التلقائي.",
+    errProvider: "استخدم من 2 إلى 40 حرفًا أو رقمًا أو . _ / - أو اتركه فارغًا.",
+    errExpiry: "أدخل تاريخًا كاملًا وصحيحًا أو اتركه فارغًا.",
+    errExpired: "هذا التاريخ منقضٍ. مدّده أو امسحه، أو أوقف الإيقاف التلقائي.",
     deleteTitle: "حذف هذه الشركة؟",
     deleteBody: (name) => `سيتم حذف «${name}» نهائيًا.`,
-    created: "تمت إضافة الشركة. افتح إعداداتها لتفعيلها.",
+    created: "تمت إضافة الشركة. فعّلها من بطاقتها.",
     updated: "تم تحديث الشركة.",
-    contractSaved: "تم حفظ العقد وتفعيل الشركة وإضافة الفئات القياسية.",
+    contractSaved: "تم حفظ العقد وتفعيل الشركة.",
     contractUpdated: "تم حفظ إعدادات العقد.",
-    activated: "تم تفعيل الشركة وإضافة الفئات القياسية.",
+    activated: "تم تفعيل الشركة. اضبط فئاتها من إدارة الفئات.",
     deactivated: "تم إيقاف الشركة وأصبحت فئاتها غير مفعّلة.",
     deleted: "تم حذف الشركة.",
     failed: "فشلت العملية وتمت إعادة الحالة السابقة.",
@@ -177,8 +188,9 @@ const ar: Messages = {
         UNAUTHORIZED: "انتهت الجلسة. سجّل الدخول مرة أخرى.",
         RECORD_NOT_FOUND: "لم تعد الشركة موجودة. حدّث الصفحة.",
         DUPLICATE_RECORD: "توجد شركة بنفس الاسم أو معرّف نفيس أو الرقم الضريبي.",
-        CONTRACT_REQUIRED: "أكمل إعدادات العقد قبل التفعيل.",
-        CONTRACT_EXPIRED: "العقد منتهٍ. مدّد تاريخ الانتهاء أولًا.",
+        CONTRACT_EXPIRED: "العقد منتهٍ. افتح إعدادات العقد لتمديد التاريخ أو مسحه، أو أوقف الإيقاف التلقائي.",
+        INVALID_PROVIDER_CODE: "أدخل رمز مقدم خدمة صحيحًا أو اتركه فارغًا.",
+        INVALID_EXPIRY: "أدخل تاريخ انتهاء صحيحًا أو اتركه فارغًا.",
         NPHIES_REQUIRED: "أضف معرّف نفيس قبل التفعيل.",
         HAS_PATIENTS: "الشركة مرتبطة بمرضى. أوقفها بدلًا من حذفها.",
         HAS_CLASSES: "احذف فئات الشركة أولًا.",
@@ -254,16 +266,17 @@ function daysUntil(date: string): number {
     return Math.round((Date.parse(date) - Date.parse(todayInRiyadh())) / 86_400_000);
 }
 
+/** No expiry date means an open-ended contract: never suspended. */
 function isSuspended(payer: PayerRow): boolean {
-    return payer.autoSuspendOnExpiry && payer.contractExpiryDate !== null && daysUntil(payer.contractExpiryDate) < 0;
+    if (!payer.contractExpiryDate || !payer.autoSuspendOnExpiry) return false;
+    return daysUntil(payer.contractExpiryDate) < 0;
 }
 
 function isOperational(payer: PayerRow): boolean {
     return payer.isActive && !isSuspended(payer);
 }
 
-function formatDate(date: string | null, locale: Locale): string {
-    if (!date) return "—";
+function formatDate(date: string, locale: Locale): string {
     return new Intl.DateTimeFormat(locale === "ar" ? "ar-SA-u-ca-gregory-nu-latn" : "en-US", {
         month: "short", day: "numeric", year: "numeric", timeZone: "UTC",
     }).format(new Date(`${date}T00:00:00Z`));
@@ -273,6 +286,41 @@ function latinDigits(value: string): string {
     return value
         .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
         .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06f0));
+}
+
+/* ------------------------------------------------------------------ */
+/* cross-page sync: in-flight mutations survive client-side navigation */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The policies page keeps saving class toggles after the user navigates here. Loading while those requests are
+ * still in flight would show intermediate data ("4 of 4 classes active" after NW3 was already switched off),
+ * so every read waits for the shared in-flight counter to drain first. The same helper exists in the policies page.
+ */
+type InsuranceSync = { inflight: number; idle: Promise<void>; release: () => void };
+type SyncWindow = Window & { __mjdInsuranceSync?: InsuranceSync };
+
+function insuranceSync(): InsuranceSync {
+    const w = window as SyncWindow;
+    return (w.__mjdInsuranceSync ??= { inflight: 0, idle: Promise.resolve(), release: () => undefined });
+}
+
+function beginInsuranceSync(): void {
+    const sync = insuranceSync();
+    if (sync.inflight === 0) sync.idle = new Promise<void>((resolve) => { sync.release = resolve; });
+    sync.inflight += 1;
+}
+
+function endInsuranceSync(): number {
+    const sync = insuranceSync();
+    sync.inflight = Math.max(0, sync.inflight - 1);
+    if (sync.inflight === 0) sync.release();
+    return sync.inflight;
+}
+
+async function waitForInsuranceSync(): Promise<void> {
+    const sync = (window as SyncWindow).__mjdInsuranceSync;
+    while (sync && sync.inflight > 0) await sync.idle;
 }
 
 /* ------------------------------------------------------------------ */
@@ -296,12 +344,19 @@ function upsert<T extends { id: string }>(list: T[], id: string, row: T | null):
     return exists ? list.map((item) => (item.id === id ? row : item)) : [row, ...list];
 }
 
-function useOptimisticRows<T extends { id: string }>() {
+/**
+ * `onSettled` runs once the LAST in-flight mutation has finished (success or failure), so the Next.js client
+ * Router Cache is refreshed with the final state and never with an intermediate one.
+ */
+function useOptimisticRows<T extends { id: string }>(onSettled?: () => void) {
     const [base, setBase] = useState<T[]>([]);
     const [operations, setOperations] = useState<Operation<T>[]>([]);
     const sequence = useRef(0);
     const chains = useRef(new Map<string, Promise<void>>());
     const failedCreates = useRef(new Set<string>());
+    const settledRef = useRef(onSettled);
+
+    useEffect(() => { settledRef.current = onSettled; });
 
     const rows = useMemo(
         () => operations.reduce((list, op) => upsert(list, op.id, op.apply(list.find((r) => r.id === op.id) ?? null)), base),
@@ -311,10 +366,12 @@ function useOptimisticRows<T extends { id: string }>() {
     // The UI updates now; server calls for the same row run strictly in order.
     const mutate = useCallback(({ id, apply, run, onFail, isCreate }: Mutation<T>) => {
         const key = ++sequence.current;
+        beginInsuranceSync();
         setOperations((current) => [...current, { key, id, apply }]);
 
         const task = async () => {
             let failure: Failure | null = null;
+            let remaining = 0;
             try {
                 if (failedCreates.current.has(id)) return;
                 const outcome = await run();
@@ -325,11 +382,13 @@ function useOptimisticRows<T extends { id: string }>() {
             } finally {
                 // Dropping the operation is the rollback when the server rejected it.
                 setOperations((current) => current.filter((op) => op.key !== key));
+                remaining = endInsuranceSync();
             }
             if (failure) {
                 if (isCreate) failedCreates.current.add(id);
                 onFail(failure);
             }
+            if (remaining === 0) settledRef.current?.();
         };
 
         chains.current.set(id, (chains.current.get(id) ?? Promise.resolve()).then(task));
@@ -441,15 +500,16 @@ function Modal({
     );
 }
 
-function Toggle({ checked, onChange, label }: { checked: boolean; onChange: () => void; label: string }) {
+function Toggle({ checked, onChange, label, disabled }: { checked: boolean; onChange: () => void; label: string; disabled?: boolean }) {
     return (
         <button
             type="button"
             role="switch"
             aria-checked={checked}
             aria-label={label}
+            disabled={disabled}
             onClick={onChange}
-            className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors duration-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 ${checked ? "bg-teal-500" : "bg-slate-300 dark:bg-slate-600"}`}
+            className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors duration-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 disabled:cursor-not-allowed disabled:opacity-40 ${checked ? "bg-teal-500" : "bg-slate-300 dark:bg-slate-600"}`}
         >
             <span className={`h-5 w-5 rounded-full bg-white shadow transition-transform duration-200 ${checked ? "translate-x-6 rtl:-translate-x-6" : "translate-x-1 rtl:-translate-x-1"}`} />
         </button>
@@ -457,8 +517,8 @@ function Toggle({ checked, onChange, label }: { checked: boolean; onChange: () =
 }
 
 function Field({
-    label, error, hint, locked, lockedLabel, children,
-}: { label: string; error?: string; hint?: string; locked?: boolean; lockedLabel?: string; children: ReactNode }) {
+    label, error, hint, help, locked, lockedLabel, children,
+}: { label: string; error?: string; hint?: string; help?: string; locked?: boolean; lockedLabel?: string; children: ReactNode }) {
     return (
         <label className="block min-w-0">
             <span className="mb-2 flex items-center gap-2 text-sm font-semibold text-slate-800 dark:text-slate-200">
@@ -468,6 +528,7 @@ function Field({
             </span>
             {children}
             {error && <span role="alert" className="mt-1 block text-xs font-medium text-rose-500">{error}</span>}
+            {help && <span className="mt-1.5 block text-xs leading-relaxed text-slate-500 dark:text-slate-400">{help}</span>}
         </label>
     );
 }
@@ -493,12 +554,13 @@ function PayerCard({
     // Inactive or suspended companies never expose active classes.
     const activeClasses = operational ? payer.activeClassCount : 0;
     const lowClasses = activeClasses * 2 <= payer.classCount;
+    const showContract = (operational || suspended) && Boolean(payer.providerCode || payer.contractExpiryDate);
 
     const statusLabel = suspended
         ? t.suspended
         : operational
             ? payer.classCount ? t.classes(activeClasses, payer.classCount) : t.noClasses
-            : payer.providerCode ? t.noActiveClasses : t.notContracted;
+            : payer.classCount ? t.noActiveClasses : t.notContracted;
     const statusTone = suspended
         ? "bg-rose-500/10 text-rose-500"
         : !operational || payer.classCount === 0
@@ -521,16 +583,27 @@ function PayerCard({
                 </div>
             </div>
 
-            {operational && (
+            {showContract && (
                 <dl className="mt-4 space-y-1.5 border-t border-slate-200 pt-4 text-sm text-slate-500 dark:border-slate-800 dark:text-slate-400">
-                    <div className="flex gap-1.5"><dt>{t.providerCode}:</dt><dd dir="ltr" className="font-semibold text-slate-900 dark:text-white">{payer.providerCode ?? "—"}</dd></div>
-                    <div className="flex gap-1.5">
-                        <dt>{t.expiry}:</dt>
-                        <dd className={`font-semibold ${days !== null && days <= 30 ? "text-amber-500" : "text-slate-900 dark:text-white"}`}>
-                            {formatDate(payer.contractExpiryDate, locale)}
-                        </dd>
-                    </div>
+                    {payer.providerCode && (
+                        <div className="flex gap-1.5"><dt>{t.providerCode}:</dt><dd dir="ltr" className="font-semibold text-slate-900 dark:text-white">{payer.providerCode}</dd></div>
+                    )}
+                    {payer.contractExpiryDate && (
+                        <div className="flex gap-1.5">
+                            <dt>{t.expiry}:</dt>
+                            <dd className={`font-semibold ${days !== null && days <= RENEWAL_ALERT_DAYS ? "text-amber-500" : "text-slate-900 dark:text-white"}`}>
+                                {formatDate(payer.contractExpiryDate, locale)}
+                            </dd>
+                        </div>
+                    )}
                 </dl>
+            )}
+
+            {(operational || suspended) && days !== null && days <= RENEWAL_ALERT_DAYS && (
+                <p className={`mt-3 flex items-center gap-2 text-xs font-medium ${suspended ? "text-rose-500" : "text-amber-500"}`}>
+                    <AlertTriangle className="h-4 w-4 shrink-0" />
+                    {days < 0 ? t.expiredAgo(-days) : t.expiresIn(days)}
+                </p>
             )}
 
             <div className="mt-4 flex items-center justify-between gap-3">
@@ -542,18 +615,17 @@ function PayerCard({
             </div>
 
             <div className="mt-4 flex gap-3 border-t border-slate-200 pt-4 dark:border-slate-800">
+                <button type="button" onClick={onSettings} aria-label={t.settings} title={t.settings} className={`${outlineButton} w-12 !px-0`}>
+                    <Settings className="h-5 w-5" />
+                </button>
                 {operational ? (
-                    <>
-                        <button type="button" onClick={onSettings} aria-label={t.settings} title={t.settings} className={`${outlineButton} w-12 !px-0`}>
-                            <Settings className="h-5 w-5" />
-                        </button>
-                        <Link href={`/admin/insurance/policies?payer=${payer.id}`} className={`${primaryButton} flex-1`}>
-                            {t.manage} <ArrowRight className="h-4 w-4 rtl:rotate-180" />
-                        </Link>
-                    </>
+                    <Link href={`/admin/insurance/policies?payer=${payer.id}`} className={`${primaryButton} flex-1`}>
+                        {t.manage} <ArrowRight className="h-4 w-4 rtl:rotate-180" />
+                    </Link>
                 ) : (
-                    <button type="button" onClick={onSettings} className={`${primaryButton} flex-1`}>
-                        {t.activate} <ArrowRight className="h-4 w-4 rtl:rotate-180" />
+                    // A suspended contract cannot be re-activated until its date or auto-suspend setting changes.
+                    <button type="button" onClick={suspended ? onSettings : onToggle} className={`${primaryButton} flex-1`}>
+                        {suspended ? t.settings : t.activate} <ArrowRight className="h-4 w-4 rtl:rotate-180" />
                     </button>
                 )}
             </div>
@@ -594,22 +666,29 @@ function ContractModal({
 }) {
     const [draft, setDraft] = useState<ContractDraft>(() => initial ?? draftFrom(payer));
     const [errors, setErrors] = useState<Partial<Record<"providerCode" | "expiry", string>>>({});
+    const expiryRef = useRef<HTMLInputElement>(null);
     const set = <K extends keyof ContractDraft>(key: K, value: ContractDraft[K]) => {
         setDraft((current) => ({ ...current, [key]: value }));
         setErrors({});
     };
     const days = draft.expiry ? daysUntil(draft.expiry) : null;
+    const hasExpiry = draft.expiry !== "";
     const wasOperational = isOperational(payer);
 
     function submit(event: FormEvent, close: () => void) {
         event.preventDefault();
+        const providerCode = latinDigits(draft.providerCode).trim().toUpperCase();
         const next: typeof errors = {};
-        if (!/^[A-Z0-9][A-Z0-9._/-]{1,39}$/.test(draft.providerCode.trim())) next.providerCode = t.errProvider;
-        if (!draft.expiry) next.expiry = t.errExpiry;
-        else if (draft.autoSuspend && daysUntil(draft.expiry) < 0) next.expiry = t.errExpired;
+        if (providerCode && !/^[A-Z0-9][A-Z0-9._/-]{1,39}$/.test(providerCode)) next.providerCode = t.errProvider;
+        // A half-typed date reports an empty value; it must not be silently saved as "no date".
+        if (expiryRef.current?.validity.badInput || (draft.expiry && !/^20\d{2}-\d{2}-\d{2}$/.test(draft.expiry))) {
+            next.expiry = t.errExpiry;
+        } else if (draft.expiry && draft.autoSuspend && daysUntil(draft.expiry) < 0) {
+            next.expiry = t.errExpired;
+        }
         setErrors(next);
         if (Object.keys(next).length) return;
-        onSubmit({ ...draft, providerCode: draft.providerCode.trim() });
+        onSubmit({ ...draft, providerCode });
         close();
     }
 
@@ -628,25 +707,32 @@ function ContractModal({
                             </span>
                         </div>
 
-                        <div className="grid gap-5 sm:grid-cols-2">
-                            <Field label={t.providerCode} error={errors.providerCode}>
+                        <div className="grid items-start gap-5 sm:grid-cols-2">
+                            <Field label={t.providerCode} hint={t.optional} help={t.providerCodeHelp} error={errors.providerCode}>
                                 <input dir="ltr" value={draft.providerCode} maxLength={40} autoComplete="off" placeholder="PRV-00000" aria-invalid={Boolean(errors.providerCode)} onChange={(e) => set("providerCode", e.target.value.toUpperCase())} className={inputClass} />
                             </Field>
-                            <Field label={t.expiryDate} error={errors.expiry}>
-                                <input type="date" dir="ltr" min="2000-01-01" max="2099-12-31" value={draft.expiry} aria-invalid={Boolean(errors.expiry)} onChange={(e) => set("expiry", e.target.value)} className={inputClass} />
-                            </Field>
+                            <div className="min-w-0">
+                                <Field label={t.expiryDate} hint={t.optional} help={t.expiryHelp} error={errors.expiry}>
+                                    <input ref={expiryRef} type="date" dir="ltr" min="2000-01-01" max="2099-12-31" value={draft.expiry} aria-invalid={Boolean(errors.expiry)} onChange={(e) => set("expiry", e.target.value)} className={inputClass} />
+                                </Field>
+                                {hasExpiry && (
+                                    <button type="button" onClick={() => set("expiry", "")} className="mt-2 text-xs font-semibold text-teal-600 dark:text-teal-300">
+                                        {t.clearDate}
+                                    </button>
+                                )}
+                            </div>
                         </div>
 
                         <div className="flex items-start justify-between gap-4 border-y border-slate-200 py-4 dark:border-slate-800">
                             <div>
                                 <p className="text-sm font-semibold">{t.autoSuspend}</p>
-                                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">{t.autoSuspendHelp}</p>
+                                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">{hasExpiry ? t.autoSuspendHelp : t.autoSuspendNeedsDate}</p>
                             </div>
-                            <Toggle checked={draft.autoSuspend} onChange={() => set("autoSuspend", !draft.autoSuspend)} label={t.autoSuspend} />
+                            <Toggle checked={hasExpiry && draft.autoSuspend} disabled={!hasExpiry} onChange={() => set("autoSuspend", !draft.autoSuspend)} label={t.autoSuspend} />
                         </div>
 
-                        {days !== null && days <= 60 && (
-                            <p className={`flex items-center gap-2 text-sm font-medium ${days < 0 ? "text-rose-500" : "text-amber-500"}`}>
+                        {days !== null && days <= RENEWAL_ALERT_DAYS && (
+                            <p className={`flex items-center gap-2 text-sm font-medium ${days < 0 && draft.autoSuspend ? "text-rose-500" : "text-amber-500"}`}>
                                 <AlertTriangle className="h-5 w-5" />
                                 {days < 0 ? t.expiredAgo(-days) : t.expiresIn(days)}
                             </p>
@@ -772,13 +858,27 @@ type ModalState =
 type Tab = "ALL" | "CONTRACTED" | "INACTIVE";
 type Toast = { id: number; kind: "success" | "error"; message: string };
 
-export default function InsurancePayersPage({ initialLocale }: { initialLocale: Locale }) {
+/**
+ * `initialPayers` / `initialMissingCount` are optional server props (from payers/page.tsx).
+ * Whenever they change (for example after `router.refresh()`), the local state is re-synchronised with them.
+ */
+export default function InsurancePayersPage({
+    initialLocale,
+    initialPayers,
+    initialMissingCount,
+}: {
+    initialLocale: Locale;
+    initialPayers?: PayerRow[];
+    initialMissingCount?: number;
+}) {
+    const router = useRouter();
     const [locale, setLocale] = useState<Locale>(initialLocale);
     const [sidebarOpen, setSidebarOpen] = useState(false);
-    const { rows: payers, setBase, mutate } = useOptimisticRows<PayerRow>();
-    const [loading, setLoading] = useState(true);
+    // After the last queued mutation settles, refresh in the background so the client Router Cache stays current.
+    const { rows: payers, setBase, mutate } = useOptimisticRows<PayerRow>(() => router.refresh());
+    const [loading, setLoading] = useState(initialPayers === undefined);
     const [loadError, setLoadError] = useState(false);
-    const [missing, setMissing] = useState(0);
+    const [missing, setMissing] = useState(initialMissingCount ?? 0);
     const [importing, setImporting] = useState(false);
     const [query, setQuery] = useState("");
     const [tab, setTab] = useState<Tab>("ALL");
@@ -786,6 +886,7 @@ export default function InsurancePayersPage({ initialLocale }: { initialLocale: 
     const [modal, setModal] = useState<ModalState>(null);
     const [toasts, setToasts] = useState<Toast[]>([]);
     const sequence = useRef(0);
+    const loadSequence = useRef(0);
 
     const t = locale === "ar" ? ar : en;
     const isRtl = locale === "ar";
@@ -808,22 +909,48 @@ export default function InsurancePayersPage({ initialLocale }: { initialLocale: 
         return id;
     }, [dismiss]);
 
+    // Server props -> local state: keeps `activeClassCount` / `classCount` fresh whenever the server data changes.
+    useEffect(() => {
+        if (!initialPayers) return;
+        setBase(initialPayers);
+        if (typeof initialMissingCount === "number") setMissing(initialMissingCount);
+        setLoading(false);
+    }, [initialPayers, initialMissingCount, setBase]);
+
     const load = useCallback(async () => {
+        const current = ++loadSequence.current;
         setLoadError(false);
         try {
+            // Never read while a class-toggle sequence (possibly started on the policies page) is still in flight.
+            await waitForInsuranceSync();
             const result = await getPayersAction();
+            // Ignore a response that was overtaken by a newer load.
+            if (current !== loadSequence.current) return;
             if (result.success && result.data) {
                 setBase(result.data.payers);
                 setMissing(result.data.missingDirectoryCount);
             } else setLoadError(true);
         } catch {
-            setLoadError(true);
+            if (current === loadSequence.current) setLoadError(true);
         } finally {
-            setLoading(false);
+            if (current === loadSequence.current) setLoading(false);
         }
     }, [setBase]);
 
+    // Always fetch fresh counts on mount / client-side navigation back to this page.
     useEffect(() => { void load(); }, [load]);
+
+    // Re-sync when the tab becomes visible again or the page is restored from the back/forward cache.
+    useEffect(() => {
+        const onVisible = () => { if (document.visibilityState === "visible") void load(); };
+        const onPageShow = (event: PageTransitionEvent) => { if (event.persisted) void load(); };
+        document.addEventListener("visibilitychange", onVisible);
+        window.addEventListener("pageshow", onPageShow);
+        return () => {
+            document.removeEventListener("visibilitychange", onVisible);
+            window.removeEventListener("pageshow", onPageShow);
+        };
+    }, [load]);
 
     const explain = (failure: Failure) =>
         (failure.code && t.codes[failure.code]) || (locale === "en" && failure.error) || t.failed;
@@ -879,28 +1006,28 @@ export default function InsurancePayersPage({ initialLocale }: { initialLocale: 
     function saveContract(payer: PayerRow, draft: ContractDraft) {
         const id = payer.id;
         const wasOperational = isOperational(payer);
+        const providerCode = draft.providerCode || null;
+        const contractExpiryDate = draft.expiry || null;
 
         commit(wasOperational ? t.contractUpdated : t.contractSaved, {
             id,
             apply: (row) => row && {
-                ...row, isActive: true, providerCode: draft.providerCode, contractExpiryDate: draft.expiry,
+                ...row, isActive: true, providerCode, contractExpiryDate,
                 autoSuspendOnExpiry: draft.autoSuspend,
                 classCount: row.classCount || STANDARD_CLASS_COUNT,
             },
             run: async () => toOutcome(await saveContractAction({
-                payerId: id, providerCode: draft.providerCode, contractExpiryDate: draft.expiry,
-                autoSuspendOnExpiry: draft.autoSuspend,
+                payerId: id, providerCode, contractExpiryDate, autoSuspendOnExpiry: draft.autoSuspend,
             })),
         }, () => ({ type: "contract", id, draft, nonce: nonce() }));
     }
 
+    /** One-click activate / deactivate. Never opens a modal. */
     function toggle(payer: PayerRow) {
         const next = !isOperational(payer);
-        // Activation without a valid contract goes straight to the contract form.
-        if (next && (!payer.providerCode || !payer.contractExpiryDate || isSuspended(payer))) {
-            setModal({ type: "contract", id: payer.id, nonce: nonce() });
-            return;
-        }
+        if (next && !payer.nphiesPayerId) return void notify("error", t.codes.NPHIES_REQUIRED!);
+        if (next && isSuspended(payer)) return void notify("error", t.codes.CONTRACT_EXPIRED!);
+
         commit(next ? t.activated : t.deactivated, {
             id: payer.id,
             apply: (row) => row && (next
@@ -931,6 +1058,7 @@ export default function InsurancePayersPage({ initialLocale }: { initialLocale: 
                 notify("success", t.imported(result.data.imported));
                 await load();
                 setMissing(0);
+                router.refresh();
             } else notify("error", explain(result));
         } catch {
             notify("error", t.failed);

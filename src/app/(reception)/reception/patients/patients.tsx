@@ -11,8 +11,12 @@
 //    dropdown change. The directory is re-read only after a real mutation (create / edit /
 //    book visit) or an explicit Retry; "Verify NPHIES" patches the single returned row in place.
 //  - Locale: `initialLocale` is passed by page.tsx (getLocale()) and seeds the locale state.
-//  - NPHIES: "Verify NPHIES" / "Check NPHIES Eligibility" run through nphies.checkEligibility
-//    (NPHIES_MODE = SIMULATOR | PRODUCTION) inside the server actions.
+//  - NPHIES: "Verify NPHIES" / "Check NPHIES Eligibility" run a discovery check (National ID / Iqama
+//    ONLY) through nphies.checkEligibility (NPHIES_MODE = simulation | production) inside the server
+//    actions. The server cross-checks the returned payer + network against the organization's
+//    contracts and returns Case A (covered) / B (active but not contracted) / C (no insurance).
+//  - Register modal: Payer / Plan-Class / Member ID are optional before the check; the check enables
+//    as soon as a valid 10-digit ID is entered and auto-fills the matching payer, class and member ID.
 //  - AR/EN + RTL/LTR follow `locale`; Dark/Light follows the app-level `dark` class.
 // ============================================================================
 
@@ -46,8 +50,10 @@ import {
     Plus,
     RotateCcw,
     Search,
+    ShieldAlert,
     ShieldCheck,
     ShieldPlus,
+    ShieldX,
     UserRound,
     X,
 } from "lucide-react";
@@ -67,6 +73,7 @@ import {
     getVisitSlotsAction,
     updatePatientAction,
     verifyPatientNphiesAction,
+    type CoverageGapReason,
     type EligibilityCheckData,
     type NphiesPatientState,
     type PatientCopay,
@@ -201,15 +208,19 @@ const en = {
     fldMobile: "Mobile Number",
     fldInsured: "Insured (NPHIES)",
     fldPayer: "Insurance Payer",
-    fldPolicy: "Policy Plan",
+    fldPolicy: "Policy Plan / Class",
     fldMember: "Member / Card ID",
+    optionalTag: "Optional",
     selectPayer: "Select payer",
-    selectPolicy: "Select policy plan",
+    selectPolicy: "Select policy plan / class",
     selectGender: "Select gender",
     policyExpiredTag: "Expired",
     noPolicies: "No active policy plans for this payer",
     checkEligibility: "Check NPHIES Eligibility",
     checking: "Checking NPHIES…",
+    checkHint: "Enter a valid 10-digit National ID / Iqama number to enable the check.",
+    checkByIdNote: "Discovery check — uses the ID number only.",
+    autoFilled: "Payer, class and member ID were filled from NPHIES. You can still edit them.",
     eligStatus: "Status",
     eligActive: "Active Coverage",
     eligInactive: "Policy Inactive / Expired",
@@ -221,6 +232,25 @@ const en = {
     eligVerifiedNow: "Verified just now",
     eligCashFallback: "Collect payment in cash, or renew the policy.",
     eligReuse: "This result is saved with the patient.",
+
+    covCovered: "Eligible & Covered by Center",
+    covPayer: "Payer",
+    covClassNetwork: "Matched Class & Network",
+    covCopayRule: "Co-pay Rule",
+    covCopayPending: "Co-pay rules for this class have not been configured yet.",
+    covExcluded: "Excluded in: {list}",
+    covMember: "Member ID",
+    covUnknownPayer: "Unknown payer",
+    covNotContracted:
+        "Active insurance found ({payer} - {network}), but this payer/class is not contracted with our center. Patient must book as Cash.",
+    covNone: "No active insurance coverage found in NPHIES. Proceed as Cash patient.",
+    covReasonPayerNotConfigured: "This payer is not configured for our center.",
+    covReasonPayerInactive: "The payer contract is inactive for our center.",
+    covReasonPayerExpired: "The payer contract with our center has expired.",
+    covReasonClassNotConfigured: "This network class is not configured for the payer.",
+    covReasonClassInactive: "This class is marked Not Covered / inactive.",
+    covReasonSite: "NPHIES reports that this site is not eligible for the policy.",
+
     save: "Save Patient Profile",
     saving: "Saving…",
     errNameEn: "Enter the full name using English letters.",
@@ -426,15 +456,19 @@ const ar: typeof en = {
     fldMobile: "رقم الجوال",
     fldInsured: "مؤمَّن (نفيس)",
     fldPayer: "شركة التأمين",
-    fldPolicy: "خطة الوثيقة",
+    fldPolicy: "خطة الوثيقة / الفئة",
     fldMember: "رقم العضوية / البطاقة",
+    optionalTag: "اختياري",
     selectPayer: "اختر شركة التأمين",
-    selectPolicy: "اختر خطة الوثيقة",
+    selectPolicy: "اختر خطة الوثيقة / الفئة",
     selectGender: "اختر الجنس",
     policyExpiredTag: "منتهية",
     noPolicies: "لا توجد خطط فعّالة لهذه الشركة",
     checkEligibility: "فحص أهلية نفيس",
     checking: "جارٍ فحص نفيس…",
+    checkHint: "أدخل رقم هوية / إقامة صحيحًا من 10 أرقام لتفعيل الفحص.",
+    checkByIdNote: "فحص اكتشاف التغطية — يعتمد على رقم الهوية فقط.",
+    autoFilled: "تمت تعبئة شركة التأمين والفئة ورقم العضوية من نفيس، ويمكنك تعديلها.",
     eligStatus: "الحالة",
     eligActive: "تغطية سارية",
     eligInactive: "الوثيقة غير فعالة / منتهية",
@@ -446,6 +480,25 @@ const ar: typeof en = {
     eligVerifiedNow: "تم التحقق الآن",
     eligCashFallback: "حصّل المبلغ نقدًا أو جدّد الوثيقة.",
     eligReuse: "تُحفظ هذه النتيجة مع المريض.",
+
+    covCovered: "مؤهَّل ومغطّى لدى المركز",
+    covPayer: "شركة التأمين",
+    covClassNetwork: "الفئة والشبكة المطابقة",
+    covCopayRule: "قاعدة التحمّل",
+    covCopayPending: "لم يتم إعداد قواعد التحمّل لهذه الفئة بعد.",
+    covExcluded: "مستثناة في: {list}",
+    covMember: "رقم العضوية",
+    covUnknownPayer: "شركة غير معروفة",
+    covNotContracted:
+        "تم العثور على تأمين فعّال ({payer} - {network})، لكن هذه الشركة/الفئة غير متعاقد عليها مع مركزنا. يجب حجز المريض كنقدي.",
+    covNone: "لا توجد تغطية تأمينية فعّالة في نفيس. تابع كمريض نقدي.",
+    covReasonPayerNotConfigured: "هذه الشركة غير مُعدّة في مركزنا.",
+    covReasonPayerInactive: "عقد الشركة غير فعّال في مركزنا.",
+    covReasonPayerExpired: "انتهى عقد الشركة مع مركزنا.",
+    covReasonClassNotConfigured: "فئة الشبكة هذه غير مُعدّة لهذه الشركة.",
+    covReasonClassInactive: "هذه الفئة غير مغطّاة / غير فعّالة.",
+    covReasonSite: "تفيد نفيس بأن هذه المنشأة غير مؤهلة لهذه الوثيقة.",
+
     save: "حفظ ملف المريض",
     saving: "جارٍ الحفظ…",
     errNameEn: "أدخل الاسم الكامل بأحرف إنجليزية.",
@@ -759,6 +812,34 @@ function copayLabel(copay: PatientCopay, t: Messages): string {
             : fill(t.copayFixed, { value: copay.value });
 
     return base;
+}
+
+/** "20% Co-pay, Max 100 SAR" */
+function copayRuleText(copay: PatientCopay | null, t: Messages): string | null {
+    if (copay === null) return null;
+
+    const base = copayLabel(copay, t);
+
+    return copay.cap !== null ? `${base}, ${fill(t.copayCap, { value: copay.cap })}` : base;
+}
+
+function gapReasonText(reason: CoverageGapReason | null, t: Messages): string | null {
+    switch (reason) {
+        case "PAYER_NOT_CONFIGURED":
+            return t.covReasonPayerNotConfigured;
+        case "PAYER_INACTIVE":
+            return t.covReasonPayerInactive;
+        case "PAYER_CONTRACT_EXPIRED":
+            return t.covReasonPayerExpired;
+        case "CLASS_NOT_CONFIGURED":
+            return t.covReasonClassNotConfigured;
+        case "CLASS_INACTIVE":
+            return t.covReasonClassInactive;
+        case "SITE_NOT_ELIGIBLE":
+            return t.covReasonSite;
+        default:
+            return null;
+    }
 }
 
 /* ------------------------- in-memory directory logic ------------------------- */
@@ -1408,13 +1489,8 @@ const EMPTY_FORM: FormState = {
     memberId: "",
 };
 
-const ELIGIBILITY_FIELDS: ReadonlyArray<keyof FormState> = [
-    "nationalId",
-    "identityType",
-    "payerId",
-    "policyId",
-    "memberId",
-];
+/** Changing one of these invalidates the shown NPHIES result (payer / class / member edits do not). */
+const ELIGIBILITY_FIELDS: ReadonlyArray<keyof FormState> = ["nationalId", "identityType"];
 
 function validateForm(form: FormState, t: Messages, today: string, mode: "full" | "eligibility"): FormErrors {
     const errors: FormErrors = {};
@@ -1438,80 +1514,136 @@ function validateForm(form: FormState, t: Messages, today: string, mode: "full" 
 
         if (form.gender === "") errors.gender = t.errGender;
         if (normalizeSaudiMobile(form.phone) === null) errors.phone = t.errPhone;
-    }
 
-    if (form.insured || mode === "eligibility") {
-        if (form.payerId === "") errors.payerId = t.errPayer;
-        if (form.memberId.trim().length < 3) errors.memberId = t.errMember;
+        // Payer / class / member are only mandatory when the patient is saved as insured.
+        if (form.insured) {
+            if (form.payerId === "") errors.payerId = t.errPayer;
+            if (form.memberId.trim().length < 3) errors.memberId = t.errMember;
+        }
     }
 
     return errors;
 }
 
+/**
+ * Result banner of the NPHIES discovery check, after the server cross-checked the payer + network
+ * with the center's contracts:
+ *  - Case A (green)  Eligible & Covered by Center
+ *  - Case B (amber)  Active in NPHIES, but not contracted with the center → Cash
+ *  - Case C (red)    No active insurance in NPHIES → Cash
+ */
 function EligibilityBox({ data, t, locale }: { data: EligibilityCheckData; t: Messages; locale: Locale }) {
     const isAr = locale === "ar";
+    const cov = data.coverage;
     const message = isAr ? data.messageAr : data.messageEn;
+    const nphiesPayer = (isAr ? data.payerNameAr : data.payerNameEn) ?? t.covUnknownPayer;
+    const centerPayer = (isAr ? cov.payerNameAr : cov.payerNameEn) ?? nphiesPayer;
+    const network = data.networkCode ?? data.planClass ?? t.none;
+    const className = (isAr ? (cov.policyNameAr ?? cov.policyNameEn) : cov.policyNameEn) ?? data.planName;
+    const excluded = cov.excludedClinics.map((clinic) => (isAr ? clinic.nameAr : clinic.nameEn));
+    const copayText = copayRuleText(cov.copay, t);
+    const reasonText = gapReasonText(cov.reason, t);
 
-    const tone =
-        data.state === "ELIGIBLE"
-            ? {
-                box: "border-teal-500 bg-teal-500/10 shadow-[0_0_24px_-8px_rgba(20,184,166,0.55)]",
-                icon: "bg-teal-500 text-white",
-                title: t.eligActive,
-            }
-            : data.state === "PENDING"
-                ? { box: "border-amber-500 bg-amber-500/10", icon: "bg-amber-500 text-white", title: t.eligPending }
-                : data.state === "EXPIRED"
-                    ? { box: "border-orange-500 bg-orange-500/10", icon: "bg-orange-500 text-white", title: t.eligInactive }
-                    : { box: "border-rose-500 bg-rose-500/10", icon: "bg-rose-500 text-white", title: t.eligError };
+    let box: string;
+    let icon: string;
+    let Icon: IconComponent;
+    let title: string;
 
-    const statusLabel =
-        data.state === "ELIGIBLE" ? t.stEligible : data.state === "PENDING" ? t.stPending : data.state === "EXPIRED" ? t.stExpired : t.eligError;
+    switch (cov.decision) {
+        case "COVERED":
+            box = "border-emerald-500 bg-emerald-500/10 shadow-[0_0_24px_-8px_rgba(16,185,129,0.55)]";
+            icon = "bg-emerald-500 text-white";
+            Icon = Check;
+            title = t.covCovered;
+            break;
+        case "NOT_COVERED":
+            box = "border-amber-500 bg-amber-500/10";
+            icon = "bg-amber-500 text-white";
+            Icon = ShieldAlert;
+            title = fill(t.covNotContracted, { payer: nphiesPayer, network });
+            break;
+        case "NO_INSURANCE":
+            box = "border-rose-500 bg-rose-500/10";
+            icon = "bg-rose-500 text-white";
+            Icon = ShieldX;
+            title = t.covNone;
+            break;
+        case "PENDING":
+            box = "border-amber-500 bg-amber-500/10";
+            icon = "bg-amber-500 text-white";
+            Icon = CircleAlert;
+            title = t.eligPending;
+            break;
+        default:
+            box = "border-rose-500 bg-rose-500/10";
+            icon = "bg-rose-500 text-white";
+            Icon = CircleAlert;
+            title = t.eligError;
+            break;
+    }
 
     return (
         <div className="space-y-2">
-            <div className={`rounded-xl border p-4 ${tone.box}`} role="status" aria-live="polite">
-                <div className="flex items-center gap-3">
-                    <span className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full ${tone.icon}`}>
-                        {data.state === "ELIGIBLE" ? <Check className="h-4 w-4" /> : <CircleAlert className="h-4 w-4" />}
+            <div className={`rounded-xl border p-4 ${box}`} role="status" aria-live="polite">
+                <div className="flex items-start gap-3">
+                    <span className={`mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full ${icon}`}>
+                        <Icon className="h-4 w-4" />
                     </span>
-                    <p className="text-sm font-semibold text-slate-900 dark:text-white">
-                        {t.eligStatus}: {statusLabel}
-                        <span aria-hidden className="mx-2">•</span>
-                        {tone.title}
+                    <p className="text-sm font-semibold leading-relaxed text-slate-900 dark:text-white">
+                        {cov.decision === "COVERED" ? `${t.eligStatus}: ${title}` : title}
                     </p>
                 </div>
 
                 <dl className="mt-3 space-y-1 text-sm text-slate-700 dark:text-slate-300">
-                    {data.copay !== null && data.state === "ELIGIBLE" && (
-                        <div className="flex flex-wrap gap-x-2">
-                            <dt className="text-slate-500 dark:text-slate-400">{t.eligCopay}:</dt>
-                            <dd className="font-medium text-slate-900 dark:text-white">
-                                {data.copay.kind === "PERCENT" ? `${data.copay.value}%` : `${data.copay.value} SAR`}
-                                {data.copay.cap !== null && ` (${fill(t.copayCap, { value: data.copay.cap })})`}
-                            </dd>
-                        </div>
+                    {cov.decision === "COVERED" && (
+                        <>
+                            <div className="flex flex-wrap gap-x-2">
+                                <dt className="text-slate-500 dark:text-slate-400">{t.covPayer}:</dt>
+                                <dd className="font-medium text-slate-900 dark:text-white">{centerPayer}</dd>
+                            </div>
+                            <div className="flex flex-wrap gap-x-2">
+                                <dt className="text-slate-500 dark:text-slate-400">{t.covClassNetwork}:</dt>
+                                <dd className="font-medium text-slate-900 dark:text-white">
+                                    {className ?? t.none} — <span dir="ltr">{network}</span>
+                                </dd>
+                            </div>
+                            <div className="flex flex-wrap gap-x-2">
+                                <dt className="text-slate-500 dark:text-slate-400">{t.covCopayRule}:</dt>
+                                <dd className="font-medium text-slate-900 dark:text-white">
+                                    {copayText ?? t.covCopayPending}
+                                </dd>
+                            </div>
+                            {data.memberId !== null && (
+                                <div className="flex flex-wrap gap-x-2">
+                                    <dt className="text-slate-500 dark:text-slate-400">{t.covMember}:</dt>
+                                    <dd dir="ltr" className="font-medium text-slate-900 dark:text-white">
+                                        {data.memberId}
+                                    </dd>
+                                </div>
+                            )}
+                            {excluded.length > 0 && (
+                                <p className="mt-2 flex items-start gap-2 rounded-lg border border-amber-500/60 bg-amber-500/10 p-2.5 text-amber-800 dark:text-amber-300">
+                                    <CircleAlert className="mt-0.5 h-4 w-4 shrink-0" />
+                                    {fill(t.covExcluded, { list: excluded.join(isAr ? "، " : ", ") })}
+                                </p>
+                            )}
+                        </>
                     )}
-                    {data.planName !== null && (
-                        <div className="flex flex-wrap gap-x-2">
-                            <dt className="text-slate-500 dark:text-slate-400">{t.eligPlan}:</dt>
-                            <dd className="font-medium text-slate-900 dark:text-white">
-                                {(isAr ? data.payerNameAr : data.payerNameEn) ?? ""} · {data.planName}
-                            </dd>
-                        </div>
+
+                    {cov.decision === "NOT_COVERED" && reasonText !== null && (
+                        <p className="font-medium text-amber-800 dark:text-amber-300">{reasonText}</p>
                     )}
-                    <div className="flex flex-wrap gap-x-2">
+
+                    {(cov.decision === "ERROR" || cov.decision === "PENDING") && message !== null && (
+                        <p className="pt-1">{message}</p>
+                    )}
+
+                    <div className="flex flex-wrap gap-x-2 pt-1">
                         <dt className="text-slate-500 dark:text-slate-400">{t.eligRef}:</dt>
                         <dd dir="ltr" className="font-medium text-slate-900 dark:text-white">
                             #{data.referenceNumber}
                         </dd>
                     </div>
-                    {message !== null && data.state !== "ELIGIBLE" && (
-                        <p className="pt-1 text-slate-700 dark:text-slate-300">{message}</p>
-                    )}
-                    {data.state === "EXPIRED" && (
-                        <p className="pt-1 font-medium text-orange-700 dark:text-orange-300">{t.eligCashFallback}</p>
-                    )}
                 </dl>
             </div>
             <p className="flex items-center justify-center gap-1.5 text-center text-xs text-teal-700 dark:text-teal-300">
@@ -1554,8 +1686,12 @@ function PatientFormModal({
     const [checking, setChecking] = useState(false);
     const [eligibility, setEligibility] = useState<EligibilityCheckData | null>(null);
     const [checkError, setCheckError] = useState("");
+    const [autoFilled, setAutoFilled] = useState(false);
 
     const today = options?.today ?? new Date().toISOString().slice(0, 10);
+
+    /* The check only needs a valid 10-digit National ID / Iqama. */
+    const idReady = /^[12]\d{9}$/.test(toLatinDigits(form.nationalId.trim()));
 
     /* Load the patient's existing values when editing. */
     useEffect(() => {
@@ -1613,6 +1749,7 @@ function PatientFormModal({
         if (ELIGIBILITY_FIELDS.includes(key)) {
             setEligibility(null);
             setCheckError("");
+            setAutoFilled(false);
         }
     }, []);
 
@@ -1634,10 +1771,11 @@ function PatientFormModal({
         () =>
             (payer?.policies ?? []).map((policy) => {
                 const name = locale === "ar" ? (policy.nameAr ?? policy.nameEn) : policy.nameEn;
+                const code = policy.networkCode ? ` — ${policy.networkCode}` : "";
 
                 return {
                     value: policy.id,
-                    label: policy.expired ? `${name} · ${t.policyExpiredTag}` : name,
+                    label: policy.expired ? `${name}${code} · ${t.policyExpiredTag}` : `${name}${code}`,
                     disabled: policy.expired && policy.id !== initialPolicyId,
                 };
             }),
@@ -1647,7 +1785,12 @@ function PatientFormModal({
     const nationalityValue = form.identityType === "NATIONAL_ID" ? "SA" : "OTHER";
     const saudi = form.identityType === "NATIONAL_ID";
 
+    /* Manual selection / override: picking a payer, class or member flags the patient as insured. */
     const onPayerChange = (value: string) => {
+        setAutoFilled(false);
+
+        if (value !== "" && !form.insured) update("insured", true);
+
         update("payerId", value);
 
         const next = options?.payers.find((item) => item.id === value);
@@ -1656,8 +1799,53 @@ function PatientFormModal({
         update("policyId", valid.length === 1 ? (valid[0]?.id ?? "") : "");
     };
 
+    const onPolicyChange = (value: string) => {
+        setAutoFilled(false);
+
+        if (value !== "" && !form.insured) update("insured", true);
+
+        update("policyId", value);
+    };
+
+    const onMemberChange = (value: string) => {
+        setAutoFilled(false);
+
+        if (value.trim() !== "" && !form.insured) update("insured", true);
+
+        update("memberId", value);
+    };
+
     const onIdentityChange = (value: IdentityType) => {
         update("identityType", value);
+    };
+
+    /** Applies the verified result to the form: auto-fill when covered, cash when not. */
+    const applyEligibility = (data: EligibilityCheckData) => {
+        const coverage = data.coverage;
+
+        if (coverage.decision === "COVERED" && coverage.payerId !== null) {
+            setForm((current) => ({
+                ...current,
+                insured: true,
+                payerId: coverage.payerId ?? "",
+                policyId: coverage.policyId ?? "",
+                memberId: data.memberId ?? current.memberId,
+            }));
+            setErrors((current) => {
+                const next = { ...current };
+
+                delete next.payerId;
+                delete next.policyId;
+                delete next.memberId;
+
+                return next;
+            });
+            setAutoFilled(true);
+        } else if (coverage.decision === "NOT_COVERED" || coverage.decision === "NO_INSURANCE") {
+            // Case B / C: the patient must be booked as Cash.
+            setForm((current) => ({ ...current, insured: false }));
+            setAutoFilled(false);
+        }
     };
 
     const runCheck = async () => {
@@ -1681,15 +1869,13 @@ function PatientFormModal({
             dateOfBirth: form.dateOfBirth,
             gender: form.gender,
             phone: form.phone,
-            payerId: form.payerId,
-            policyId: form.policyId,
-            memberId: form.memberId.trim(),
         });
 
         setChecking(false);
 
         if (result.success && result.data) {
             setEligibility(result.data);
+            applyEligibility(result.data);
         } else {
             if (result.field !== undefined) {
                 setErrors((current) => ({ ...current, [result.field as PatientFormField]: errorText(t, result.code, result.error) }));
@@ -1727,10 +1913,9 @@ function PatientFormModal({
             payerId: form.insured ? form.payerId : "",
             policyId: form.insured ? form.policyId : "",
             memberId: form.insured ? form.memberId.trim() : "",
+            // The server re-reads this audit row and recomputes the center match (cash cases included).
             eligibilityReference:
-                form.insured && eligibility !== null && eligibility.state !== "ERROR"
-                    ? eligibility.referenceNumber
-                    : null,
+                eligibility !== null && eligibility.state !== "ERROR" ? eligibility.referenceNumber : null,
         };
 
         const result = isEdit ? await updatePatientAction(input) : await createPatientAction(input);
@@ -1749,8 +1934,10 @@ function PatientFormModal({
         else setFormError(message);
     };
 
-    const insuranceDisabled = !form.insured;
     const busy = saving || loadingValues;
+    const optionalTag = !form.insured ? (
+        <span className="ms-1.5 text-xs font-normal text-slate-500 dark:text-slate-400">({t.optionalTag})</span>
+    ) : null;
 
     return (
         <ModalShell
@@ -1951,11 +2138,7 @@ function PatientFormModal({
                             aria-checked={form.insured}
                             aria-labelledby={`${titleId}-insured`}
                             disabled={loadingValues}
-                            onClick={() => {
-                                update("insured", !form.insured);
-                                setEligibility(null);
-                                setCheckError("");
-                            }}
+                            onClick={() => update("insured", !form.insured)}
                             className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors duration-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-white disabled:opacity-50 dark:focus-visible:ring-offset-slate-900 ${form.insured ? "bg-teal-500" : "bg-slate-300 dark:bg-slate-700"}`}
                         >
                             <span
@@ -1971,9 +2154,12 @@ function PatientFormModal({
                         </button>
                     </div>
 
-                    <div className={insuranceDisabled ? "space-y-5 opacity-50" : "space-y-5"}>
+                    <div className="space-y-5">
                         <div>
-                            <FieldLabel htmlFor={`${titleId}-payer`}>{t.fldPayer}</FieldLabel>
+                            <FieldLabel htmlFor={`${titleId}-payer`}>
+                                {t.fldPayer}
+                                {optionalTag}
+                            </FieldLabel>
                             {optionsLoading && options === null ? (
                                 <Skeleton className="h-11 w-full rounded-lg" />
                             ) : (
@@ -1983,7 +2169,6 @@ function PatientFormModal({
                                     onChange={onPayerChange}
                                     options={payerOptions}
                                     placeholder={t.selectPayer}
-                                    disabled={insuranceDisabled}
                                     isRtl={isRtl}
                                     ariaLabel={t.fldPayer}
                                     invalidState={errors.payerId !== undefined}
@@ -1994,17 +2179,20 @@ function PatientFormModal({
                         </div>
 
                         <div>
-                            <FieldLabel htmlFor={`${titleId}-policy`}>{t.fldPolicy}</FieldLabel>
+                            <FieldLabel htmlFor={`${titleId}-policy`}>
+                                {t.fldPolicy}
+                                {optionalTag}
+                            </FieldLabel>
                             {optionsLoading && options === null ? (
                                 <Skeleton className="h-11 w-full rounded-lg" />
                             ) : (
                                 <SelectBox
                                     id={`${titleId}-policy`}
                                     value={form.policyId}
-                                    onChange={(value) => update("policyId", value)}
+                                    onChange={onPolicyChange}
                                     options={policyOptions}
                                     placeholder={form.payerId === "" ? t.selectPayer : t.selectPolicy}
-                                    disabled={insuranceDisabled || form.payerId === ""}
+                                    disabled={form.payerId === ""}
                                     isRtl={isRtl}
                                     ariaLabel={t.fldPolicy}
                                     invalidState={errors.policyId !== undefined}
@@ -2015,29 +2203,44 @@ function PatientFormModal({
                         </div>
 
                         <div>
-                            <FieldLabel htmlFor={`${titleId}-member`}>{t.fldMember}</FieldLabel>
+                            <FieldLabel htmlFor={`${titleId}-member`}>
+                                {t.fldMember}
+                                {optionalTag}
+                            </FieldLabel>
                             <input
                                 id={`${titleId}-member`}
                                 dir="ltr"
                                 value={form.memberId}
                                 maxLength={40}
-                                disabled={insuranceDisabled}
-                                onChange={(event) => update("memberId", event.target.value)}
+                                onChange={(event) => onMemberChange(event.target.value)}
                                 autoComplete="off"
                                 className={`${baseInput} ${errors.memberId ? invalidInput : ""} ${isRtl ? "text-end" : ""}`}
                             />
                             <FieldError message={errors.memberId} />
                         </div>
 
-                        <button
-                            type="button"
-                            onClick={() => void runCheck()}
-                            disabled={insuranceDisabled || checking || loadingValues}
-                            className={`${tealButton} h-12 w-full text-base`}
-                        >
-                            {checking ? <LoaderCircle className="h-5 w-5 animate-spin" /> : <ShieldCheck className="h-5 w-5" />}
-                            {checking ? t.checking : t.checkEligibility}
-                        </button>
+                        {autoFilled && (
+                            <p className="flex items-start gap-1.5 text-xs font-medium text-teal-700 dark:text-teal-300">
+                                <Check className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                                {t.autoFilled}
+                            </p>
+                        )}
+
+                        <div className="space-y-1.5">
+                            <button
+                                type="button"
+                                onClick={() => void runCheck()}
+                                disabled={!idReady || checking || loadingValues}
+                                className={`${tealButton} h-12 w-full text-base`}
+                            >
+                                {checking ? <LoaderCircle className="h-5 w-5 animate-spin" /> : <ShieldCheck className="h-5 w-5" />}
+                                {checking ? t.checking : t.checkEligibility}
+                            </button>
+                            <p className="flex items-center justify-center gap-1.5 text-center text-xs text-slate-500 dark:text-slate-400">
+                                <Info className="h-3.5 w-3.5 shrink-0" />
+                                {idReady ? t.checkByIdNote : t.checkHint}
+                            </p>
+                        </div>
 
                         {eligibility !== null && <EligibilityBox data={eligibility} t={t} locale={locale} />}
 
@@ -3108,15 +3311,20 @@ export default function PatientsDirectoryPage({ initialLocale }: { initialLocale
 
             patchRow(updated);
 
-            if (eligibility.state === "ELIGIBLE") {
-                const payer = (locale === "ar" ? eligibility.payerNameAr : eligibility.payerNameEn) ?? "";
+            const decision = eligibility.coverage.decision;
+            const payer = (locale === "ar" ? eligibility.payerNameAr : eligibility.payerNameEn) ?? tm.covUnknownPayer;
+            const network = eligibility.networkCode ?? tm.none;
+
+            if (decision === "COVERED") {
                 const copay = eligibility.copay !== null ? ` · ${copayLabel(eligibility.copay, tm)}` : "";
 
                 pushToast("success", `${tm.toastVerified} ${payer}${copay}`.trim());
-            } else if (eligibility.state === "PENDING") {
+            } else if (decision === "NOT_COVERED") {
+                pushToast("error", fill(tm.covNotContracted, { payer, network }));
+            } else if (decision === "NO_INSURANCE") {
+                pushToast("error", tm.covNone);
+            } else if (decision === "PENDING") {
                 pushToast("info", tm.toastPending);
-            } else if (eligibility.state === "EXPIRED") {
-                pushToast("error", tm.toastExpired);
             } else {
                 pushToast("error", (locale === "ar" ? eligibility.messageAr : eligibility.messageEn) ?? tm.toastEligError);
             }

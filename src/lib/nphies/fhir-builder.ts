@@ -6,6 +6,9 @@
  *   (the facade builds the bundle once, then hands it to whichever adapter is active).
  * - Builders never validate business data (e.g. national ID format) on purpose:
  *   validation is the receiver's job (simulator / NPHIES), which returns OperationOutcome.
+ * - Eligibility supports `purpose: ["discovery"]`: the CoverageEligibilityRequest omits `insurer`
+ *   (and the Coverage / insurer Organization resources) and carries only the Patient identifier
+ *   (National ID / Iqama). The message is addressed to the NPHIES platform itself.
  * - Only side-effect sources: `crypto.randomUUID()` and the injectable `now` Date.
  */
 
@@ -64,6 +67,8 @@ export const NPHIES_SYSTEMS = {
     iqama: "http://nphies.sa/identifier/iqama",
     providerLicense: "http://nphies.sa/license/provider-license",
     payerLicense: "http://nphies.sa/license/payer-license",
+    /** Addressee of `discovery` messages: the NPHIES platform itself. */
+    nphiesPlatform: "http://nphies.sa/license/nphies",
     practitionerLicense: "http://nphies.sa/license/practitioner-license",
     requestIdentifier: "http://mjdital.sa/identifier/request",
     memberIdentifier: "http://mjdital.sa/identifier/member",
@@ -83,6 +88,7 @@ export const NPHIES_SYSTEMS = {
     coverageClass: "http://terminology.hl7.org/CodeSystem/coverage-class",
     coverageType: "http://terminology.hl7.org/CodeSystem/v3-ActCode",
     subscriberRelationship: "http://terminology.hl7.org/CodeSystem/subscriber-relationship",
+    siteEligibility: "http://nphies.sa/terminology/CodeSystem/site-eligibility",
     /** SBS — Saudi Billing System service codes. */
     sbs: "http://nphies.sa/terminology/CodeSystem/services",
     /** SFDA drug registration codes. */
@@ -103,9 +109,12 @@ export const MJDITAL_EXTENSIONS = {
     medicationRequest: "http://mjdital.sa/StructureDefinition/medication-request",
     retryAfterMs: "http://mjdital.sa/StructureDefinition/retry-after-ms",
     adjudicationOutcome: "http://nphies.sa/StructureDefinition/extension-adjudication-outcome",
+    siteEligibility: "http://nphies.sa/StructureDefinition/extension-siteEligibility",
 } as const;
 
 const DISCOVERY_PAYER_ID = "INS-DISCOVERY";
+/** Receiver identifier used by `discovery` eligibility messages. */
+export const NPHIES_PLATFORM_ID = "NPHIES";
 
 /* ========================================================================== */
 /* Small pure helpers                                                         */
@@ -490,8 +499,12 @@ export function buildMessageHeader(args: {
     facility: NphiesFacilityContext;
     payerLicenseId: string;
     focus: FhirReference[];
+    /** Overrides the default payer-license destination (used by `discovery` → NPHIES platform). */
+    destination?: { system: string; value: string };
 }): FhirMessageHeader {
     const providerEndpoint = `${NPHIES_SYSTEMS.providerLicense}/${args.facility.nphiesFacilityId}`;
+    const destinationSystem = args.destination?.system ?? NPHIES_SYSTEMS.payerLicense;
+    const destinationValue = args.destination?.value ?? args.payerLicenseId;
     return {
         resourceType: "MessageHeader",
         id: newId(),
@@ -499,10 +512,10 @@ export function buildMessageHeader(args: {
         eventCoding: coding(NPHIES_SYSTEMS.messageEvents, args.event),
         destination: [
             {
-                endpoint: `${NPHIES_SYSTEMS.payerLicense}/${args.payerLicenseId}`,
+                endpoint: `${destinationSystem}/${destinationValue}`,
                 receiver: {
                     type: "Organization",
-                    identifier: { system: NPHIES_SYSTEMS.payerLicense, value: args.payerLicenseId },
+                    identifier: { system: destinationSystem, value: destinationValue },
                 },
             },
         ],
@@ -522,13 +535,53 @@ export function buildMessageHeader(args: {
 /* 1. Eligibility                                                             */
 /* ========================================================================== */
 
+/** True when the portal request asks NPHIES to discover the patient's coverage from the ID alone. */
+export function isDiscoveryEligibility(request: Pick<EligibilityCheckRequest, "purpose">): boolean {
+    return request.purpose?.includes("discovery") === true;
+}
+
 export function buildEligibilityRequestBundle(
     request: EligibilityCheckRequest,
     facility: NphiesFacilityContext,
     now: Date = new Date(),
 ): BuiltRequest {
-    const parties = buildParties(request, facility);
     const referenceNumber = generateReferenceNumber("ELG", now);
+
+    /* ---- Discovery: patient identifier only, no insurer / coverage ---- */
+    if (isDiscoveryEligibility(request)) {
+        const provider = buildProviderOrganization(facility);
+        const patient = buildPatientResource(request.patient);
+
+        const discovery: FhirCoverageEligibilityRequest = {
+            resourceType: "CoverageEligibilityRequest",
+            id: newId(),
+            meta: profile("ksa-coverage-eligibility-request"),
+            identifier: [{ system: NPHIES_SYSTEMS.requestIdentifier, value: referenceNumber }],
+            status: "active",
+            priority: concept(NPHIES_SYSTEMS.processPriority, "normal", "Normal"),
+            purpose: ["discovery"],
+            patient: resourceRef("Patient", patient.id),
+            servicedDate: request.serviceDate ?? toDateString(now),
+            created: now.toISOString(),
+            provider: resourceRef("Organization", provider.id),
+        };
+
+        const header = buildMessageHeader({
+            event: "eligibility-request",
+            facility,
+            payerLicenseId: NPHIES_PLATFORM_ID,
+            destination: { system: NPHIES_SYSTEMS.nphiesPlatform, value: NPHIES_PLATFORM_ID },
+            focus: [resourceRef("CoverageEligibilityRequest", discovery.id)],
+        });
+
+        return {
+            referenceNumber,
+            bundle: wrapBundle([header, discovery, provider, patient], now),
+        };
+    }
+
+    /* ---- Benefits / validation: insurer + coverage supplied ---- */
+    const parties = buildParties(request, facility);
 
     const eligibility: FhirCoverageEligibilityRequest = {
         resourceType: "CoverageEligibilityRequest",
@@ -537,7 +590,7 @@ export function buildEligibilityRequestBundle(
         identifier: [{ system: NPHIES_SYSTEMS.requestIdentifier, value: referenceNumber }],
         status: "active",
         priority: concept(NPHIES_SYSTEMS.processPriority, "normal", "Normal"),
-        purpose: ["benefits", "validation"],
+        purpose: request.purpose ?? ["benefits", "validation"],
         patient: resourceRef("Patient", parties.patient.id),
         servicedDate: request.serviceDate ?? toDateString(now),
         created: now.toISOString(),

@@ -2,8 +2,10 @@
 /**
  * Mjdital NPHIES service facade (HL7 FHIR R4) — Adapter / Strategy pattern.
  *
- * `NPHIES_MODE` selects the adapter at call time ("SIMULATOR" default | "PRODUCTION").
- * Reception / Doctor Portal code is identical in both modes.
+ * `NPHIES_MODE` selects the adapter at call time:
+ *   - "simulation" (default; legacy "SIMULATOR" is accepted) → deterministic simulator
+ *   - "production"                                            → live NPHIES HSB over mTLS
+ * Reception / Doctor Portal code and the HL7 FHIR R4 payload are identical in both modes.
  *
  * Every call:
  *   1. loads the tenant's facility profile (CenterSettings.nphiesFacilityId, names),
@@ -12,72 +14,30 @@
  *   4. normalizes the FHIR response into a portal-friendly result,
  *   5. persists an audit row in `nphies_transactions` (scoped by organization_id).
  *
- * @example Reception Portal — eligibility check (Server Action)
+ * @example Reception Portal — discovery eligibility from the National ID / Iqama only
  * ```ts
- * "use server";
- * import { nphies } from "@/lib/nphies";
- *
- * export async function checkPatientEligibility(patientId: string) {
- *   const session = await requireSession(["RECEPTIONIST", "ADMIN"]);
- *   const patient = await getPatient(session.organizationId, patientId);
- *   const res = await nphies.checkEligibility({
- *     organizationId: session.organizationId,
- *     patient: {
- *       nationalId: patient.nationalId,
- *       identityType: patient.identityType,
- *       fullNameEn: patient.fullNameEn,
- *       fullNameAr: patient.fullNameAr,
- *       insuranceMemberId: patient.insuranceMemberId ?? undefined,
- *     },
- *     payer: { nphiesPayerId: patient.insuranceProvider?.nphiesPayerId ?? undefined },
- *   });
- *   if (!res.success) return { error: res.error?.messageAr };
- *   if (res.result?.cashFallbackRequired) return { alert: "Policy inactive — collect cash payment" };
- *   return { payer: res.result?.payerNameAr, copay: res.result?.copayPercentage };
+ * const res = await nphies.checkEligibility({
+ *   organizationId: session.organizationId,
+ *   patient: { nationalId: "1000000011", identityType: "NATIONAL_ID" },
+ *   purpose: ["discovery"],
+ * });
+ * if (res.result?.policyStatus === "active") {
+ *   // res.result.payerNphiesId / networkCode / subscriberId → cross-check with the center's contracts
  * }
  * ```
  *
  * @example Doctor Portal — pre-authorization, then poll when queued
  * ```ts
- * const pre = await nphies.requestPreAuthorization({
- *   organizationId,
- *   patient: { nationalId: "1000000002", identityType: "NATIONAL_ID" },
- *   practitioner: { fullNameEn: "Dr. Sara Alharbi", scfhsLicenseNumber: "SCFHS-100234" },
- *   diagnoses: [{ icd10AmCode: "R10.4", description: "Abdominal pain" }],
- *   items: [
- *     { code: "56001-00", nameEn: "MRI Abdomen", category: "radiology", modality: "MRI",
- *       quantity: 1, unitPrice: 900 },
- *   ],
- * });
+ * const pre = await nphies.requestPreAuthorization({ organizationId, patient, practitioner, diagnoses, items });
  * if (pre.result?.outcome === "queued") {
- *   // later (e.g. every ~3 s from a client poll or a job):
  *   const polled = await nphies.pollStatus({ organizationId, referenceNumber: pre.referenceNumber });
- *   // polled.result?.outcome === "complete" && polled.result.preAuthRef → attach to the order
  * }
  * ```
  *
- * @example Doctor Portal — e-Prescription (SFDA code)
+ * @example e-Prescription / Claim
  * ```ts
- * const rx = await nphies.submitEPrescription({
- *   organizationId,
- *   patient: { nationalId: "1000000003", identityType: "NATIONAL_ID" },
- *   practitioner: { fullNameEn: "Dr. Sara Alharbi", scfhsLicenseNumber: "SCFHS-100234" },
- *   diagnoses: [{ icd10AmCode: "J06.9" }],
- *   medications: [
- *     { sfdaCode: "1234567", nameEn: "Amoxicillin 500mg", dosageText: "1 capsule 3x daily",
- *       quantity: 21, daysSupply: 7, unitPrice: 1.5 },
- *   ],
- * });
- * // rx.result?.totalPatientShare → show co-pay at the pharmacy step
- * ```
- *
- * @example Billing — claim submission (after pre-auth)
- * ```ts
- * const claim = await nphies.submitClaim({
- *   organizationId, patient, practitioner, diagnoses, items,
- *   preAuthRef: pre.result?.preAuthRef ?? undefined,
- * });
- * // claim.result?.payableAmount / rejectedAmount / justification
+ * const rx = await nphies.submitEPrescription({ organizationId, patient, practitioner, diagnoses, medications });
+ * const claim = await nphies.submitClaim({ organizationId, patient, practitioner, diagnoses, items });
  * ```
  */
 
@@ -85,7 +45,6 @@ import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/db/prisma";
 
 import {
-    NPHIES_SYSTEMS,
     MJDITAL_EXTENSIONS,
     buildClaimSubmissionBundle,
     buildEPrescriptionBundle,
@@ -101,7 +60,7 @@ import {
     roundMoney,
 } from "./fhir-builder";
 import { NphiesProductionAdapter, NphiesProductionError } from "./production";
-import { NphiesSimulatorAdapter } from "./simulator";
+import { NphiesSimulatorAdapter, type SimPayer } from "./simulator";
 import type {
     BuiltRequest,
     ClaimSubmissionRequest,
@@ -137,6 +96,7 @@ import type {
     PortalMoneyTotals,
     PreAuthorizationRequest,
     PreAuthorizationResult,
+    SiteEligibility,
 } from "./types";
 
 export * from "./types";
@@ -157,13 +117,24 @@ export class NphiesConfigurationError extends Error {
 const DEFAULT_POLL_INTERVAL_MS = 3000;
 const POLLABLE_TYPES: NphiesTransactionType[] = ["PRE_AUTHORIZATION", "CLAIM", "E_PRESCRIPTION"];
 
+/** `.env` values accepted for NPHIES_MODE (case-insensitive) → internal mode. */
+const NPHIES_MODE_ALIASES: Record<string, NphiesMode> = {
+    SIMULATION: "SIMULATOR",
+    SIMULATOR: "SIMULATOR",
+    SIM: "SIMULATOR",
+    PRODUCTION: "PRODUCTION",
+    PROD: "PRODUCTION",
+    LIVE: "PRODUCTION",
+};
+
 export function resolveNphiesMode(raw: string | undefined = process.env["NPHIES_MODE"]): NphiesMode {
-    const value = (raw ?? "SIMULATOR").trim().toUpperCase();
-    if (value === "SIMULATOR" || value === "PRODUCTION") {
-        return value;
+    const value = (raw ?? "simulation").trim().toUpperCase();
+    const mode = NPHIES_MODE_ALIASES[value];
+    if (mode !== undefined) {
+        return mode;
     }
     throw new NphiesConfigurationError(
-        `Invalid NPHIES_MODE "${raw ?? ""}". Expected "SIMULATOR" or "PRODUCTION".`,
+        `Invalid NPHIES_MODE "${raw ?? ""}". Expected "simulation" or "production".`,
     );
 }
 
@@ -174,6 +145,23 @@ function parseEnvInt(name: string): number | undefined {
     }
     const parsed = Number.parseInt(raw, 10);
     return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+/**
+ * The organization's own payers (those with an NPHIES payer ID). The simulator uses them to answer
+ * discovery requests with a payer that really exists for the tenant (active or not).
+ */
+async function loadSimulatorPayerCatalog(organizationId: string): Promise<SimPayer[]> {
+    const rows = await prisma.insuranceProvider.findMany({
+        where: { organizationId, nphiesPayerId: { not: null } },
+        select: { nphiesPayerId: true, nameEn: true, nameAr: true },
+        orderBy: [{ nameEn: "asc" }, { id: "asc" }],
+    });
+    return rows.flatMap((row) =>
+        row.nphiesPayerId === null
+            ? []
+            : [{ licenseId: row.nphiesPayerId, nameEn: row.nameEn, nameAr: row.nameAr }],
+    );
 }
 
 const adapterCache = new Map<NphiesMode, NphiesAdapter>();
@@ -191,6 +179,7 @@ export function getNphiesAdapter(mode: NphiesMode = resolveNphiesMode()): Nphies
             : new NphiesSimulatorAdapter({
                 ...(latencyMs !== undefined ? { latencyMs } : {}),
                 ...(queueDelayMs !== undefined ? { queueDelayMs } : {}),
+                payerCatalog: loadSimulatorPayerCatalog,
             });
     adapterCache.set(mode, adapter);
     return adapter;
@@ -199,14 +188,6 @@ export function getNphiesAdapter(mode: NphiesMode = resolveNphiesMode()): Nphies
 /* ========================================================================== */
 /* Normalization helpers                                                      */
 /* ========================================================================== */
-
-const EMPTY_TOTALS: PortalMoneyTotals = {
-    submitted: 0,
-    approved: 0,
-    rejected: 0,
-    patientShare: 0,
-    insurerShare: 0,
-};
 
 function toJson(value: unknown): Prisma.InputJsonValue {
     return JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
@@ -316,6 +297,11 @@ function requireClaimResponse(responseBundle: FhirBundle): FhirClaimResponse {
     return claimResponse;
 }
 
+/**
+ * Normalizes a `CoverageEligibilityResponse` bundle (discovery or benefits) — identical for the
+ * simulator and live NPHIES: insurer (payer reference), `Coverage.network`, `Coverage.subscriberId`,
+ * `insurance.inforce`, benefit period, benefits and the site-eligibility extension.
+ */
 export function normalizeEligibility(responseBundle: FhirBundle): EligibilityResult {
     const response = findResource(responseBundle, "CoverageEligibilityResponse");
     if (response === undefined) {
@@ -326,6 +312,7 @@ export function normalizeEligibility(responseBundle: FhirBundle): EligibilityRes
         findOrganizationByType(responseBundle, "ins") ?? findResources(responseBundle, "Organization")[0];
     const insurance = response.insurance?.[0];
     const active = insurance?.inforce === true;
+    const discovery = response.purpose.includes("discovery");
     const items = insurance?.item ?? [];
     const benefits = items.flatMap((i) => i.benefit ?? []);
     const benefitCode = (code: string) =>
@@ -338,17 +325,32 @@ export function normalizeEligibility(responseBundle: FhirBundle): EligibilityRes
     const cap = benefitCode("copay-maximum")?.allowedMoney?.value;
     const limit = benefitCode("benefit")?.allowedMoney?.value;
 
+    const siteCode = insurance?.extension?.find((e) => e.url === MJDITAL_EXTENSIONS.siteEligibility)
+        ?.valueCodeableConcept?.coding?.[0]?.code;
+    const siteEligibility: SiteEligibility | null =
+        siteCode === "eligible" || siteCode === "not-eligible" ? siteCode : null;
+
     return {
         outcome: response.outcome,
         policyStatus: active ? "active" : "not-active",
         cashFallbackRequired: !active,
-        statusMessageEn: response.disposition ?? (active ? "Policy Active" : "Policy Inactive / Expired"),
-        statusMessageAr: active ? "الوثيقة فعالة" : "الوثيقة غير فعالة / منتهية الصلاحية",
-        payerNphiesId: insurerOrg?.identifier?.[0]?.value ?? null,
-        payerNameEn: insurerOrg?.name ?? null,
+        discovery,
+        statusMessageEn:
+            response.disposition ??
+            (active ? "Policy Active" : discovery ? "No active insurance coverage found" : "Policy Inactive / Expired"),
+        statusMessageAr: active
+            ? "الوثيقة فعالة"
+            : discovery
+                ? "لا توجد تغطية تأمينية فعالة في نفيس"
+                : "الوثيقة غير فعالة / منتهية الصلاحية",
+        payerNphiesId: insurerOrg?.identifier?.[0]?.value ?? response.insurer.identifier?.value ?? null,
+        payerNameEn: insurerOrg?.name ?? response.insurer.display ?? null,
         payerNameAr: insurerOrg?.alias?.[0] ?? null,
         planName: planClassEntry("plan")?.name ?? null,
         planClass: planClassEntry("class")?.value ?? null,
+        networkCode: coverage?.network ?? planClassEntry("network")?.value ?? null,
+        subscriberId: coverage?.subscriberId ?? coverage?.identifier?.[0]?.value ?? null,
+        siteEligibility,
         copayPercentage: copayPercent ?? null,
         consultationCopayCap: cap ?? null,
         coverageLimit: limit ?? null,
@@ -576,7 +578,7 @@ export class NphiesService {
         this.db = options.db ?? prisma;
     }
 
-    /** 1. Eligibility Check — Reception Portal. */
+    /** 1. Eligibility Check — Reception Portal (benefits / validation, or `discovery` by ID only). */
     checkEligibility(
         request: EligibilityCheckRequest,
     ): Promise<NphiesServiceResponse<EligibilityResult>> {
@@ -733,14 +735,6 @@ export class NphiesService {
             );
         }
         const latencyMs = Math.round(performance.now() - started);
-        // ---------------------------------------------------------------------------
-        // CONTINUATION of src/lib/nphies/index.ts
-        // Paste this block directly after the line:
-        //     const latencyMs = Math.round(performance.now() - started);
-        // inside `private async execute(...)`.
-        // Housekeeping: delete the unused `NPHIES_SYSTEMS` name from the
-        // "./fhir-builder" import list at the top of index.ts (the rest is used).
-        // ---------------------------------------------------------------------------
 
         if (portalError === null) {
             portalError = extractPortalError(responseBundle);

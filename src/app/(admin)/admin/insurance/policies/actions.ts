@@ -2,6 +2,7 @@
 "use server";
 
 import { AuditActionType, PolicyCopayType, Prisma } from "@prisma/client";
+import { revalidatePath } from "next/cache";
 import { headers } from "next/headers";
 import { prisma } from "@/lib/db/prisma";
 import { requirePortalSession } from "@/lib/auth/guard";
@@ -48,7 +49,11 @@ export interface PolicyRow {
     /** NPHIES network code. */
     networkName: string | null;
     standardTier: StandardTierCode | null;
-    /** False for auto-seeded classes until an admin saves their coverage rules. */
+    /**
+     * True only when a local co-pay override (percentage / fixed amount) is saved for the class.
+     * False means "no local override": the co-pay is resolved dynamically from the NPHIES eligibility response.
+     * It never blocks activating the class.
+     */
     rulesConfigured: boolean;
     copayType: PolicyCopayTypeValue;
     copayValue: string;
@@ -73,7 +78,7 @@ export interface PolicyMutationData {
     higherTiers: PolicyRow[];
 }
 
-/** Empty strings mean "not set". */
+/** Empty strings mean "not set". `copayValue` and `maxPatientShare` are optional local overrides. */
 export interface PolicyInput {
     providerId: string;
     nameEn: string;
@@ -101,7 +106,20 @@ const NETWORK_PATTERN = /^[\p{L}\p{N}][\p{L}\p{M}\p{N}\s._-]{0,39}$/u;
 const DUPLICATE_MESSAGE = "This internal class code is already registered for this payer.";
 const DUPLICATE_NETWORK_MESSAGE =
     "This NPHIES network code is already assigned to another class for this insurer. NPHIES eligibility responses return network codes such as NW2, so a duplicate makes rule matching ambiguous.";
-const RULES_REQUIRED_MESSAGE = "Set the co-pay rules before this class can be accepted at the center.";
+
+/** Both routes render class data (the payers cards show "x of y classes active"), so every mutation refreshes both. */
+const POLICIES_PATH = "/admin/insurance/policies";
+const PAYERS_PATH = "/admin/insurance/payers";
+
+function revalidateInsurance(): void {
+    try {
+        revalidatePath(POLICIES_PATH);
+        revalidatePath(PAYERS_PATH);
+    } catch (error) {
+        // Cache invalidation must never turn a committed mutation into a reported failure.
+        console.error("[policies] revalidatePath failed", error);
+    }
+}
 
 const policyInclude = {
     excludedClinics: { select: { clinicId: true } },
@@ -313,14 +331,25 @@ function parseInput(input: PolicyInput) {
         return invalid("Select a valid co-pay type.", "INVALID_COPAY_TYPE");
     }
     const isPercentage = input.copayType === "PERCENTAGE";
-    const copayValue = parseAmount(input.copayValue, isPercentage ? 100 : 9999999999.99);
-    if (!copayValue) return invalid("Enter a valid co-pay value.", "INVALID_COPAY_VALUE");
 
+    // Co-pay is an optional local fallback/override: NPHIES eligibility returns the real co-pay.
+    // Empty value => no local override (stored as 0 with rulesConfigured = false).
+    let copayValue: Prisma.Decimal = new Prisma.Decimal(0);
     let maxPatientShare: Prisma.Decimal | null = null;
-    if (isPercentage && text(input.maxPatientShare)) {
-        maxPatientShare = parseAmount(input.maxPatientShare, 9999999999.99);
-        if (!maxPatientShare || maxPatientShare.isZero()) {
-            return invalid("The maximum patient share must be greater than 0.", "INVALID_MAX_SHARE");
+    let hasLocalCopay = false;
+
+    if (text(input.copayValue)) {
+        const parsedCopay = parseAmount(input.copayValue, isPercentage ? 100 : 9999999999.99);
+        if (!parsedCopay) return invalid("Enter a valid co-pay value.", "INVALID_COPAY_VALUE");
+        copayValue = parsedCopay;
+        hasLocalCopay = true;
+
+        // A cap only makes sense next to a percentage; it is ignored otherwise.
+        if (isPercentage && text(input.maxPatientShare)) {
+            maxPatientShare = parseAmount(input.maxPatientShare, 9999999999.99);
+            if (!maxPatientShare || maxPatientShare.isZero()) {
+                return invalid("The maximum patient share must be greater than 0.", "INVALID_MAX_SHARE");
+            }
         }
     }
 
@@ -349,6 +378,7 @@ function parseInput(input: PolicyInput) {
             copayType: isPercentage ? PolicyCopayType.PERCENTAGE : PolicyCopayType.FIXED_AMOUNT,
             copayValue,
             maxPatientShare,
+            rulesConfigured: hasLocalCopay,
             isActive,
             preApprovalConsultation,
             preApprovalServices,
@@ -402,9 +432,9 @@ async function enableHigherTiers(
     const higher = higherTierCodes(tier);
     if (higher.length === 0) return [];
 
+    // Co-pay is resolved dynamically via NPHIES, so every higher tier of the same payer is switched on.
     await tx.insurancePolicy.updateMany({
-        // Tiers whose co-pay rules were never configured stay off: they cannot be accepted without a known co-pay.
-        where: { organizationId, providerId, standardTier: { in: higher }, isActive: false, rulesConfigured: true },
+        where: { organizationId, providerId, standardTier: { in: higher }, isActive: false },
         data: { isActive: true },
     });
 
@@ -496,15 +526,16 @@ export async function createPolicyAction(
                 organizationId,
                 providerId: provider.id,
                 standardTier: null,
-                rulesConfigured: true,
                 excludedClinics: { create: parsed.clinicIds.map((clinicId) => ({ clinicId })) },
             },
             include: policyInclude,
         });
+        revalidateInsurance();
         await writeAudit(session, AuditActionType.CREATE, created.id, {
             policyNumber: created.policyNumber,
             networkName: created.networkName,
             providerId: created.providerId,
+            localCopayOverride: created.rulesConfigured,
             excludedClinicIds: parsed.clinicIds,
         });
 
@@ -554,7 +585,6 @@ export async function updatePolicyAction(
                 where: { id: existing.id, organizationId },
                 data: {
                     ...parsed.fields,
-                    rulesConfigured: true,
                     excludedClinics: { deleteMany: {}, create: parsed.clinicIds.map((clinicId) => ({ clinicId })) },
                 },
                 include: policyInclude,
@@ -566,10 +596,12 @@ export async function updatePolicyAction(
 
             return { updated: row, higher: above };
         });
+        revalidateInsurance();
         await writeAudit(session, AuditActionType.UPDATE, updated.id, {
             policyNumber: updated.policyNumber,
             networkName: updated.networkName,
             copayType: updated.copayType,
+            localCopayOverride: updated.rulesConfigured,
             isActive: updated.isActive,
             excludedClinicIds: parsed.clinicIds,
             higherTiers: higher.map((item) => item.id),
@@ -596,7 +628,6 @@ export async function setPolicyActiveStatusAction(
                 id: true,
                 providerId: true,
                 standardTier: true,
-                rulesConfigured: true,
                 provider: { select: providerStatusSelect },
             },
         });
@@ -604,8 +635,8 @@ export async function setPolicyActiveStatusAction(
         if (isActive && !isOperational(existing.provider)) {
             return fail("Activate the payer's contract before activating this class.", "PAYER_INACTIVE");
         }
-        // Gate: a class without configured co-pay rules cannot be switched on directly (reception would book without a known co-pay).
-        if (isActive && !existing.rulesConfigured) return fail(RULES_REQUIRED_MESSAGE, "RULES_NOT_CONFIGURED");
+        // No co-pay gate: the co-pay is fetched from the NPHIES eligibility response, so a class can be activated
+        // directly even when no local co-pay override has been configured.
 
         const { updated, higher } = await prisma.$transaction(async (tx) => {
             const row = await tx.insurancePolicy.update({
@@ -619,6 +650,7 @@ export async function setPolicyActiveStatusAction(
 
             return { updated: row, higher: above };
         });
+        revalidateInsurance();
         await writeAudit(session, AuditActionType.UPDATE, updated.id, {
             change: "status",
             isActive,
@@ -659,6 +691,7 @@ export async function deletePolicyAction(policyId: string): Promise<PolicyAction
         }
 
         await prisma.insurancePolicy.delete({ where: { id: existing.id, organizationId } });
+        revalidateInsurance();
         await writeAudit(session, AuditActionType.DELETE, existing.id, {
             policyNumber: existing.policyNumber,
             networkName: existing.networkName,

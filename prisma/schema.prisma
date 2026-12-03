@@ -12,9 +12,13 @@
 //   components/insurance/ui.tsx        (new)
 //   app/admin/insurance/payers/payers.tsx
 //   app/admin/insurance/policies/policies.tsx
+//   src/lib/nphies/*                   (discovery eligibility: types, fhir-builder, simulator, production, index)
+//   app/(reception)/reception/patients/actions.ts + patients.tsx
 //
 // SETUP
 // 1) npx prisma migrate dev --name standard_network_classes
+// 1b) npx prisma migrate dev --name patient_eligibility_snapshot
+//     (adds enum patient_eligibility_status + eligibility_* columns on patients; all nullable / defaulted)
 // 2) Run once in the Supabase SQL editor, after the migration (back up first):
 //    insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 //    values ('insurance-contracts', 'insurance-contracts', false, 10485760, '{application/pdf}')
@@ -28,6 +32,7 @@
 // 3) Server env: SUPABASE_URL (or NEXT_PUBLIC_SUPABASE_URL) and SUPABASE_SERVICE_ROLE_KEY.
 // 4) Payers that are already active receive the four standard classes the next time their
 //    contract settings are saved.
+// 5) NPHIES_MODE=simulation | production (default simulation).
 //
 // REQUIRED IN OTHER MODULES (booking, check-in, pricing, claims)
 // - A class covers a patient only when the class is active AND its payer is active and not lapsed
@@ -36,6 +41,8 @@
 // - Stop reading InsurancePolicy.expiryDate, InsuranceProvider.logoUrl and InsuranceProvider.benefits.
 // - rulesConfigured = false means the co-pay has not been reviewed yet. Do not treat it as 0%.
 // - Apply the class pre-approval rules and clinic exclusions.
+// - Patient.eligibilityStatus tells booking / billing whether the saved NPHIES check was
+//   ELIGIBLE_COVERED, ACTIVE_NOT_COVERED (book as cash) or NO_ACTIVE_INSURANCE (book as cash).
 
 generator client {
   provider        = "prisma-client-js"
@@ -47,6 +54,7 @@ datasource db {
   url       = env("DATABASE_URL")
   directUrl = env("DIRECT_URL")
 }
+
 
 enum UserRole {
   ADMIN
@@ -213,6 +221,20 @@ enum NphiesTransactionStatus {
   ERROR
 
   @@map("nphies_transaction_status")
+}
+
+/// حالة أهلية التأمين المحفوظة مع ملف المريض (نتيجة آخر فحص نفيس بعد مطابقتها مع عقود المركز).
+/// - NOT_CHECKED: لم يُجرَ فحص نفيس بعد.
+/// - ELIGIBLE_COVERED: تغطية فعالة في نفيس + شركة التأمين والفئة متعاقد عليهما وفعّالتان في المركز.
+/// - ACTIVE_NOT_COVERED: تغطية فعالة في نفيس لكن الشركة/الفئة غير متعاقد عليها في المركز (يُحجز كنقدي).
+/// - NO_ACTIVE_INSURANCE: لا توجد تغطية فعالة في نفيس (يُحجز كنقدي).
+enum PatientEligibilityStatus {
+  NOT_CHECKED
+  ELIGIBLE_COVERED
+  ACTIVE_NOT_COVERED
+  NO_ACTIVE_INSURANCE
+
+  @@map("patient_eligibility_status")
 }
 
 /// المؤسسة الرئيسية والمستأجر (Tenant) في النظام.
@@ -630,6 +652,8 @@ model Shift {
 
 
 /// بيانات المرضى على مستوى المؤسسة.
+/// - eligibility*: لقطة من آخر فحص نفيس (Discovery بالهوية فقط) بعد مطابقته مع عقود المركز.
+///   يُحسب eligibilityStatus على الخادم فقط (لا يُقبل من العميل)، ويرتبط eligibilityReference بسجل nphies_transactions.
 model Patient {
   id                    String       @id @default(uuid()) @db.Uuid
   organizationId        String       @map("organization_id") @db.Uuid
@@ -649,6 +673,16 @@ model Patient {
   insuranceApprovalCode String?      @map("insurance_approval_code")
   copayPercentage       Decimal?     @map("copay_percentage") @db.Decimal(5, 2)
   copayFixedCap         Decimal?     @map("copay_fixed_cap") @db.Decimal(12, 2)
+
+  /// Result of the last NPHIES eligibility check matched against the center's contracts.
+  eligibilityStatus      PatientEligibilityStatus @default(NOT_CHECKED) @map("eligibility_status")
+  eligibilityCheckedAt   DateTime?                @map("eligibility_checked_at")
+  /// `nphies_transactions.reference_number` of the check that produced this snapshot.
+  eligibilityReference   String?                  @map("eligibility_reference") @db.VarChar(64)
+  /// NPHIES network code returned by the check (VIP / NW1 / NW2 / NW3 ...).
+  eligibilityNetworkCode String?                  @map("eligibility_network_code") @db.VarChar(40)
+  eligibilityBenefitEnd  DateTime?                @map("eligibility_benefit_end") @db.Date
+
   createdAt             DateTime     @default(now()) @map("created_at")
   updatedAt             DateTime     @updatedAt @map("updated_at")
 
@@ -666,6 +700,7 @@ model Patient {
   @@index([organizationId, clinicId])
   @@index([organizationId, insuranceProviderId])
   @@index([organizationId, insurancePolicyId])
+  @@index([organizationId, eligibilityStatus])
   @@map("patients")
 }
 

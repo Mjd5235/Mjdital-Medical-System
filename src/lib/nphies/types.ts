@@ -34,6 +34,13 @@ export type NphiesRecordStatus = "COMPLETE" | "QUEUED" | "PARTIAL" | "ERROR";
 
 export type PortalIdentityType = "NATIONAL_ID" | "IQAMA";
 
+/** FHIR R4 `CoverageEligibilityRequest.purpose` / `CoverageEligibilityResponse.purpose`. */
+export type FhirEligibilityPurpose = "auth-requirements" | "benefits" | "discovery" | "validation";
+export type EligibilityPurpose = FhirEligibilityPurpose;
+
+/** NPHIES site-eligibility extension value (is the facility allowed to serve this coverage). */
+export type SiteEligibility = "eligible" | "not-eligible";
+
 export type ServiceCategory =
     | "consultation"
     | "laboratory"
@@ -134,6 +141,12 @@ interface NphiesBaseRequest {
 export interface EligibilityCheckRequest extends NphiesBaseRequest {
     /** ISO date; defaults to today. */
     serviceDate?: string;
+    /**
+     * FHIR `CoverageEligibilityRequest.purpose`. Defaults to ["benefits", "validation"].
+     * With `["discovery"]` the request is sent WITHOUT an insurer: NPHIES finds the patient's active
+     * coverage from the National ID / Iqama alone.
+     */
+    purpose?: EligibilityPurpose[];
 }
 
 /** Doctor Portal (labs, radiology, procedures). */
@@ -182,6 +195,8 @@ export interface EligibilityResult {
     policyStatus: "active" | "not-active";
     /** True when the Reception desk must show the cash-payment fallback alert. */
     cashFallbackRequired: boolean;
+    /** True when the request was a `discovery` request (patient identifier only, no insurer). */
+    discovery: boolean;
     statusMessageEn: string;
     statusMessageAr: string;
     payerNphiesId: string | null;
@@ -189,6 +204,12 @@ export interface EligibilityResult {
     payerNameAr: string | null;
     planName: string | null;
     planClass: string | null;
+    /** `Coverage.network` — NPHIES network code (VIP / NW1 / NW2 / NW3 ...). */
+    networkCode: string | null;
+    /** `Coverage.subscriberId` — the patient's member / card ID. */
+    subscriberId: string | null;
+    /** NPHIES site-eligibility extension, when returned. */
+    siteEligibility: SiteEligibility | null;
     /** General co-pay percentage (0–100). */
     copayPercentage: number | null;
     /** Maximum patient share per consultation (SAR), when the plan defines one. */
@@ -501,6 +522,8 @@ export interface FhirCoverage {
     period?: FhirPeriod;
     payor: FhirReference[];
     class?: FhirCoverageClass[];
+    /** FHIR R4 `Coverage.network` — NPHIES network code (VIP / NW1 / NW2 / NW3 ...). */
+    network?: string;
 }
 
 export interface FhirOrganization {
@@ -533,12 +556,13 @@ export interface FhirCoverageEligibilityRequest {
     identifier?: FhirIdentifier[];
     status: "active" | "cancelled" | "draft" | "entered-in-error";
     priority?: FhirCodeableConcept;
-    purpose: Array<"auth-requirements" | "benefits" | "discovery" | "validation">;
+    purpose: FhirEligibilityPurpose[];
     patient: FhirReference;
     servicedDate?: string;
     created: string;
     provider: FhirReference;
-    insurer: FhirReference;
+    /** Omitted on `discovery` requests (NPHIES finds the insurer from the patient identifier). */
+    insurer?: FhirReference;
     insurance?: Array<{ focal?: boolean; coverage: FhirReference }>;
 }
 
@@ -557,6 +581,7 @@ export interface FhirEligibilityItem {
 }
 
 export interface FhirEligibilityInsurance {
+    extension?: FhirExtension[];
     coverage: FhirReference;
     inforce?: boolean;
     benefitPeriod?: FhirPeriod;
@@ -569,7 +594,7 @@ export interface FhirCoverageEligibilityResponse {
     meta?: FhirMeta;
     identifier?: FhirIdentifier[];
     status: "active" | "cancelled" | "draft" | "entered-in-error";
-    purpose: Array<"auth-requirements" | "benefits" | "discovery" | "validation">;
+    purpose: FhirEligibilityPurpose[];
     patient: FhirReference;
     servicedDate?: string;
     created: string;
