@@ -306,6 +306,11 @@ function mappedTransactionError<T>(error: unknown): UserActionResult<T> | null {
                 "A Super Admin account always keeps the Admin role.",
                 "SUPER_ADMIN_ROLE_LOCKED",
             );
+        case "HAS_AUDIT_HISTORY":
+            return invalid(
+                "This user has recorded activity in the audit log and cannot be deleted. Disable the account instead.",
+                "HAS_RELATED_RECORDS",
+            );
         default:
             return null;
     }
@@ -967,12 +972,16 @@ export async function deleteUserAction(
                 }
             }
 
-            // Same approach as the Doctors module: the audit trail of the removed account is deleted
-            // inside the same transaction (tenant-scoped, prismaBase because the regular client
-            // enforces append-only audit logs), otherwise the Restrict foreign key would block it.
-            await tx.auditLog.deleteMany({
+            // The audit trail is append-only (enforced by a database trigger) and must never be
+            // deleted. An account that already has audit history cannot be hard-deleted because of
+            // the Restrict foreign key, so it must be disabled instead.
+            const auditLogCount = await tx.auditLog.count({
                 where: { organizationId: auth.organizationId, userId: target.id },
             });
+
+            if (auditLogCount > 0) {
+                throw new Error("HAS_AUDIT_HISTORY");
+            }
 
             await tx.user.delete({
                 where: { id: target.id, organizationId: auth.organizationId },

@@ -11,27 +11,39 @@
 //    aggregated with ONE scalar clinicId per clinic (see maxInvoiceCounter), invoice creation
 //    carries the visit's clinicId, and invoices are otherwise only reached through relations
 //    (appointment.invoices / zatcaTransmission.invoice), never through a top-level Invoice query.
-//  - NPHIES: eligibility checks go through the unified service in `@/lib/nphies`
-//    (`nphies.checkEligibility`). `NPHIES_MODE` ("SIMULATOR" | "PRODUCTION") selects the adapter.
+//  - NPHIES: eligibility checks AND claims go through the unified service in `@/lib/nphies`
+//    (`nphies.checkEligibility`, `nphies.submitClaim`). `NPHIES_MODE` ("simulation" | "production")
+//    selects the adapter; the HL7 FHIR R4 payload is identical in both modes.
 //  - ZATCA: `@/lib/zatca/zatca-service` (ZATCA_ENV = "SIMULATION" | "PRODUCTION") builds, signs
 //    and reports the Phase 2 Simplified Tax Invoice.
+//  - Branding: the clinic logo on the printable invoice is resolved by `@/lib/branding/logo`
+//    (bucket `center-branding`, folder `<organizationId>/`), never read raw from the DB column.
 //
 // Appointment & payment lifecycle (Saudi clinic standard):
 //   1. BOOKING   -> `SCHEDULED`, zero payment (createAppointmentAction / createWalkInAction).
 //   2. CHECK-IN  -> getCheckInQuoteAction: doctor fee + NPHIES / contract coverage + ZATCA VAT.
-//   3. SETTLE    -> settleCheckInPaymentAction, 5 ZATCA steps:
+//   3. SETTLE    -> settleCheckInPaymentAction, 5 ZATCA steps + automatic claim:
 //                   (1) pre-flight certificate check (no CSID -> abort, visit stays SCHEDULED)
 //                   (2) invoice data + UBL 2.1 XML (UUID / ICV / PIH scoped to the tenant)
 //                   (3) SHA-256 + ECDSA signature + Phase 2 TLV QR
 //                   (4) reporting API call (Simplified Tax Invoice, B2C)
-//                   (5) persistence + ZATCA transmission log + pending NPHIES claim, and ONLY THEN
-//                       the appointment moves `SCHEDULED/CONFIRMED -> WAITING`.
+//                   (5) persistence + ZATCA transmission log, and ONLY THEN the appointment moves
+//                       `SCHEDULED/CONFIRMED -> WAITING`.
+//                   (6) once the patient's co-pay is paid and the visit is WAITING, the insurer's
+//                       share is submitted to NPHIES as an HL7 FHIR R4 `Claim` (nphies.submitClaim).
+//                       The claim result (submitted / under review / accepted / rejected) is saved
+//                       in `nphies_transactions` (feeds the Live NPHIES Feed) and in the receipt
+//                       snapshot. A claim failure NEVER undoes the payment: it is recorded as a
+//                       FAILED claim and can be re-sent with retryClaimSubmissionAction.
 //                   The ICV/PIH slot is reserved in a short serializable transaction, the HTTP call
 //                   happens outside any transaction, and the result is finalized afterwards, so a
 //                   slow gateway never holds a database transaction open.
 //   4. WAITING   -> visible in the live queue and the doctor's queue.
-//   `WAITING` can never be reached without a reported invoice: updateAppointmentStatusAction and
-//   checkInAppointmentAction both refuse `-> WAITING` when the visit has no settled invoice.
+//   5. IN CLINIC -> Reception marks the arrived, paid patient `IN_PROGRESS` ("In Clinic").
+//                   Completing the consultation (`IN_PROGRESS -> COMPLETED`) is a clinical step:
+//                   only ADMIN / DOCTOR roles may do it (see allowedNextFor).
+//   `WAITING` and `IN_PROGRESS` can never be reached without a reported invoice:
+//   updateAppointmentStatusAction refuses both when the visit has no settled invoice.
 //
 // Persistence notes (schema.prisma has no QR / payment-method / status columns on Invoice):
 //   - zatca_transmissions.invoiceHash / status / httpStatus / zatcaRequestId hold the ZATCA outcome.
@@ -40,6 +52,8 @@
 //     the Admin "ZATCA Transmission Log" understands.
 //   - Pre-flight failures (Compliance / mock CSID, missing certificate) are written as REJECTED rows
 //     (see logPreflightRejection) so they show up in the Admin ZATCA Transmission Log too.
+//   - nphies_transactions (type CLAIM) holds the claim; `requestPayload.link` stores the
+//     appointment / invoice / patient / clinic / payer / class / network identifiers.
 //
 // ZATCA invoice identity rules applied at settlement:
 //   - Seller VAT (BT-31) is the VAT number embedded in the authentication certificate
@@ -59,14 +73,17 @@ import {
     Prisma,
     ZatcaResponseStatus,
 } from "@prisma/client";
-import type { DoctorPresence, DoctorProfessionalRank } from "@prisma/client";
+import type { DoctorPresence, DoctorProfessionalRank, UserRole } from "@prisma/client";
 import { prisma } from "@/lib/db/prisma";
 import { requirePortalSession } from "@/lib/auth/guard";
 import { getSession } from "@/lib/auth/session";
+import { resolveOrganizationLogoUrl } from "@/lib/branding/logo";
 import {
     NphiesConfigurationError,
     nphies,
     resolveNphiesMode,
+    type ClaimSubmissionRequest,
+    type ClaimSubmissionResult,
     type EligibilityCheckRequest,
     type EligibilityResult,
     type NphiesMode,
@@ -99,12 +116,21 @@ const FEED_LIMIT = 12;
 const PATIENT_SEARCH_LIMIT = 8;
 const MAX_BOOKING_DAYS_AHEAD = 60;
 const FRONT_DESK_PATH = "/reception";
+/** Pages that show visits / invoices / claims; all are revalidated after a mutation. */
+const REVALIDATE_PATHS = [FRONT_DESK_PATH, "/reception/billing", "/reception/appointments"] as const;
 
 /** ZATCA standard VAT rate applied to the patient's payable share of non-Saudi patients. */
 const VAT_RATE_STANDARD = 15;
 
 /** A PENDING settlement younger than this blocks a second concurrent settlement of the same visit. */
 const SETTLEMENT_LOCK_MS = 90_000;
+
+/** Claims still `QUEUED` at NPHIES are polled by the snapshot, with these limits. */
+const CLAIM_POLL_MIN_AGE_MS = 20_000;
+const CLAIM_POLL_COOLDOWN_MS = 60_000;
+const CLAIM_POLL_BATCH = 3;
+const CLAIM_POLL_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
+const CLAIM_POLL_BUDGET_MS = 4_000;
 
 const PAYMENT_METHODS = ["CASH", "MADA"] as const;
 
@@ -114,16 +140,37 @@ const NATIONAL_ID_PATTERN = /^[12]\d{9}$/;
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const VAT_NUMBER_PATTERN = /^3\d{13}3$/;
 
-/** Status moves the reception desk is allowed to make (doctors complete visits). */
-const RECEPTION_TRANSITIONS: Record<AppointmentStatus, AppointmentStatus[]> = {
-    SCHEDULED: ["CONFIRMED", "WAITING", "CANCELLED", "NO_SHOW"],
-    CONFIRMED: ["WAITING", "CANCELLED", "NO_SHOW"],
+/**
+ * Status moves the front desk (Reception) is allowed to make. Reception checks the patient in
+ * (`-> WAITING`) and marks the arrived, paid patient `In Clinic` (`-> IN_PROGRESS`), directly from
+ * Scheduled / Confirmed too when the visit already carries a settled invoice. Completing the
+ * consultation is clinical and is added for ADMIN / DOCTOR only (see allowedNextFor).
+ */
+const FRONT_DESK_TRANSITIONS: Record<AppointmentStatus, AppointmentStatus[]> = {
+    SCHEDULED: ["CONFIRMED", "WAITING", "IN_PROGRESS", "CANCELLED", "NO_SHOW"],
+    CONFIRMED: ["WAITING", "IN_PROGRESS", "CANCELLED", "NO_SHOW"],
     WAITING: ["IN_PROGRESS", "CANCELLED", "NO_SHOW"],
     IN_PROGRESS: [],
     COMPLETED: [],
     CANCELLED: [],
     NO_SHOW: [],
 };
+
+/** Roles that may complete a consultation. */
+const CLINICAL_ROLES: readonly UserRole[] = ["ADMIN", "DOCTOR"];
+
+function isClinicalRole(role: UserRole | null): boolean {
+    return role !== null && CLINICAL_ROLES.includes(role);
+}
+
+/** Next statuses available to `role` from `status` (null role = plain front-desk permissions). */
+function allowedNextFor(status: AppointmentStatus, role: UserRole | null): AppointmentStatus[] {
+    if (status === AppointmentStatus.IN_PROGRESS) {
+        return isClinicalRole(role) ? [AppointmentStatus.COMPLETED] : [];
+    }
+
+    return [...FRONT_DESK_TRANSITIONS[status]];
+}
 
 const INACTIVE_STATUSES: AppointmentStatus[] = ["CANCELLED", "NO_SHOW"];
 const ACTIVE_VISIT_STATUSES: AppointmentStatus[] = [
@@ -171,6 +218,9 @@ const CONSULTATION_ITEMS: Record<
     REGISTRAR: { code: "CONS-05", ar: "كشفية طبيب مسجّل", en: "Registrar Consultation" },
 };
 
+/** Visits whose claim is being re-sent right now (module-private, per server instance). */
+const claimRetryLocks = new Set<string>();
+
 /* -------------------------------------------------------------------------- */
 /* Public types                                                               */
 /* -------------------------------------------------------------------------- */
@@ -207,6 +257,36 @@ export type PaymentMethod = (typeof PAYMENT_METHODS)[number];
 
 export type ZatcaStatusValue = "PENDING" | "REPORTED" | "CLEARED" | "REJECTED";
 
+/**
+ * State of the insurer's claim after the patient's co-pay was paid.
+ *  - UNDER_REVIEW: submitted to NPHIES, waiting for the payer (polled automatically).
+ *  - APPROVED / PARTIALLY_APPROVED: adjudicated by the payer.
+ *  - REJECTED: the payer / NPHIES rejected the claim.
+ *  - FAILED: the claim could not be sent (transport / configuration); retry is available.
+ */
+export type ClaimStatusValue =
+    | "UNDER_REVIEW"
+    | "APPROVED"
+    | "PARTIALLY_APPROVED"
+    | "REJECTED"
+    | "FAILED";
+
+export interface ClaimSummary {
+    /** NPHIES claim reference (also the `nphies_transactions.reference_number`). */
+    reference: string | null;
+    /** `nphies_transactions.id` of the claim row (the live-feed entry). */
+    transactionId: string | null;
+    status: ClaimStatusValue;
+    nphiesStatus: NphiesTransactionStatus;
+    mode: FrontDeskNphiesMode;
+    payableAmount: number;
+    rejectedAmount: number;
+    patientShare: number;
+    messageEn: string | null;
+    messageAr: string | null;
+    submittedAt: string;
+}
+
 export interface QueueCoverage {
     state: CoverageState;
     payerNameEn: string | null;
@@ -241,6 +321,9 @@ export interface QueueItem {
     invoiceId: string | null;
     /** True when a settled invoice exists for the visit (i.e. the visit was paid at check-in). */
     paid: boolean;
+    /** Latest NPHIES claim of the patient today (only for paid visits), or null. */
+    claimStatus: ClaimStatusValue | null;
+    claimReference: string | null;
     searchText: string;
 }
 
@@ -461,6 +544,10 @@ export interface SettlementReceipt {
     sellerNameEn: string;
     sellerVatNumber: string;
     sellerCrNumber: string | null;
+    /**
+     * Clinic logo for the invoice header: a `data:` URI / signed URL resolved fresh from the
+     * `center-branding` bucket on every read, or null (the invoice then shows the clinic monogram).
+     */
     sellerLogoUrl: string | null;
     sellerPhone: string | null;
     sellerAddressAr: string;
@@ -496,8 +583,10 @@ export interface SettlementReceipt {
     vatExempt: boolean;
     /** ZATCA Phase 2 QR payload: base64 TLV (9 tags). */
     qrPayload: string;
-    /** Pending NPHIES claim reference for the insurer share, or null for cash settlements. */
+    /** NPHIES claim reference for the insurer share, or null for cash settlements. */
     claimReference: string | null;
+    /** Full claim state (submitted / under review / accepted / rejected / failed), or null. */
+    claim?: ClaimSummary | null;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -675,6 +764,24 @@ async function withSession<T>(
     }
 }
 
+/** Role of the signed-in staff member (tenant-scoped lookup); null when it cannot be resolved. */
+async function loadActorRole(ctx: Ctx): Promise<UserRole | null> {
+    if (!ctx.userId) return null;
+
+    try {
+        const user = await prisma.user.findFirst({
+            where: { id: ctx.userId, organizationId: ctx.organizationId, isActive: true },
+            select: { role: true },
+        });
+
+        return user?.role ?? null;
+    } catch (error) {
+        console.error("[loadActorRole]", error);
+
+        return null;
+    }
+}
+
 async function writeAudit(
     ctx: Ctx,
     input: {
@@ -705,10 +812,12 @@ async function writeAudit(
 }
 
 function revalidateFrontDesk(): void {
-    try {
-        revalidatePath(FRONT_DESK_PATH);
-    } catch {
-        // Revalidation is best-effort; the client always re-reads through server actions.
+    for (const path of REVALIDATE_PATHS) {
+        try {
+            revalidatePath(path);
+        } catch {
+            // Revalidation is best-effort; the client always re-reads through server actions.
+        }
     }
 }
 
@@ -1001,6 +1110,68 @@ function readPolicyInactive(payload: Prisma.JsonValue): boolean {
     return portal["policyStatus"] === "not-active";
 }
 
+/** Queue-level claim state from the stored transaction status (ERROR = needs attention). */
+function queueClaimStatus(status: NphiesTransactionStatus): ClaimStatusValue {
+    switch (status) {
+        case "COMPLETE":
+            return "APPROVED";
+        case "QUEUED":
+            return "UNDER_REVIEW";
+        case "PARTIAL":
+            return "PARTIALLY_APPROVED";
+        case "ERROR":
+            return "FAILED";
+    }
+}
+
+/**
+ * Claims that NPHIES left `QUEUED` are polled (Task / status check) so the live feed and the queue
+ * move to accepted / rejected without any manual action. Bounded in count, rate and time; never
+ * throws. Legacy placeholder rows (no FHIR bundle) are ignored.
+ */
+async function pollPendingClaims(ctx: Ctx): Promise<void> {
+    try {
+        const now = Date.now();
+
+        const pending = await prisma.nphiesTransaction.findMany({
+            where: {
+                organizationId: ctx.organizationId,
+                transactionType: NphiesTransactionType.CLAIM,
+                status: NphiesTransactionStatus.QUEUED,
+                createdAt: {
+                    gte: new Date(now - CLAIM_POLL_WINDOW_MS),
+                    lte: new Date(now - CLAIM_POLL_MIN_AGE_MS),
+                },
+                requestPayload: { path: ["fhirBundle", "resourceType"], equals: "Bundle" },
+            },
+            orderBy: { createdAt: "asc" },
+            take: CLAIM_POLL_BATCH,
+            select: { referenceNumber: true },
+        });
+
+        for (const row of pending) {
+            const recentPoll = await prisma.nphiesTransaction.findFirst({
+                where: {
+                    organizationId: ctx.organizationId,
+                    transactionType: NphiesTransactionType.POLL,
+                    referenceNumber: row.referenceNumber,
+                    createdAt: { gte: new Date(now - CLAIM_POLL_COOLDOWN_MS) },
+                },
+                select: { id: true },
+            });
+
+            if (recentPoll) continue;
+
+            await nphies.pollStatus({
+                organizationId: ctx.organizationId,
+                referenceNumber: row.referenceNumber,
+            });
+        }
+    } catch (error) {
+        console.error("[pollPendingClaims]", error);
+    }
+}
+
 async function buildSnapshot(ctx: Ctx): Promise<FrontDeskSnapshot> {
     const now = new Date();
     const today = zonedDateString(now, ctx.timezone);
@@ -1009,6 +1180,7 @@ async function buildSnapshot(ctx: Ctx): Promise<FrontDeskSnapshot> {
     if (!parsedToday) throw new Error("Unable to resolve today's date.");
 
     const { start, end } = dayRange(parsedToday, ctx.timezone);
+    const rolePromise = loadActorRole(ctx);
 
     const appointments = await prisma.appointment.findMany({
         where: {
@@ -1059,7 +1231,7 @@ async function buildSnapshot(ctx: Ctx): Promise<FrontDeskSnapshot> {
         ...new Set(appointments.map((appointment) => appointment.patient.nationalId.trim())),
     ];
 
-    const [transactions, inactiveRows, feedRows] = await Promise.all([
+    const [transactions, inactiveRows, feedRows, claimRows] = await Promise.all([
         nationalIds.length > 0
             ? prisma.nphiesTransaction.findMany({
                 where: {
@@ -1116,7 +1288,27 @@ async function buildSnapshot(ctx: Ctx): Promise<FrontDeskSnapshot> {
                 createdAt: true,
             },
         }),
+        // Today's insurance claims of the visible patients (status only, no payloads).
+        nationalIds.length > 0
+            ? prisma.nphiesTransaction.findMany({
+                where: {
+                    organizationId: ctx.organizationId,
+                    patientNationalId: { in: nationalIds },
+                    transactionType: NphiesTransactionType.CLAIM,
+                    createdAt: { gte: start },
+                },
+                orderBy: { createdAt: "desc" },
+                take: 1000,
+                select: {
+                    patientNationalId: true,
+                    status: true,
+                    referenceNumber: true,
+                },
+            })
+            : Promise.resolve([]),
     ]);
+
+    const role = await rolePromise;
 
     const inactiveIds = new Set<string>();
 
@@ -1137,6 +1329,22 @@ async function buildSnapshot(ctx: Ctx): Promise<FrontDeskSnapshot> {
                 referenceNumber: tx.referenceNumber,
                 createdAt: tx.createdAt,
                 policyInactive: inactiveIds.has(tx.id),
+            });
+        }
+    }
+
+    const latestClaimByNationalId = new Map<
+        string,
+        { status: NphiesTransactionStatus; referenceNumber: string }
+    >();
+
+    for (const row of claimRows) {
+        const key = row.patientNationalId.trim();
+
+        if (!latestClaimByNationalId.has(key)) {
+            latestClaimByNationalId.set(key, {
+                status: row.status,
+                referenceNumber: row.referenceNumber,
             });
         }
     }
@@ -1168,6 +1376,7 @@ async function buildSnapshot(ctx: Ctx): Promise<FrontDeskSnapshot> {
         const payerNameEn = patient.insuranceProvider?.nameEn ?? null;
         const payerNameAr = patient.insuranceProvider?.nameAr ?? null;
         const invoiceId = appointment.invoices[0]?.id ?? null;
+        const claim = invoiceId !== null ? latestClaimByNationalId.get(nationalId) : undefined;
 
         return {
             id: appointment.id,
@@ -1175,7 +1384,10 @@ async function buildSnapshot(ctx: Ctx): Promise<FrontDeskSnapshot> {
             scheduledAt: appointment.scheduledAt.toISOString(),
             status: appointment.status,
             isLocked: appointment.isLocked,
-            allowedNext: RECEPTION_TRANSITIONS[appointment.status],
+            // "In Clinic" needs a settled invoice, so it is only offered for paid visits.
+            allowedNext: allowedNextFor(appointment.status, role).filter(
+                (next) => next !== AppointmentStatus.IN_PROGRESS || invoiceId !== null,
+            ),
             patientId: patient.id,
             patientNameEn: patient.fullNameEn,
             patientNameAr: patient.fullNameAr,
@@ -1198,6 +1410,8 @@ async function buildSnapshot(ctx: Ctx): Promise<FrontDeskSnapshot> {
             },
             invoiceId,
             paid: invoiceId !== null,
+            claimStatus: claim ? queueClaimStatus(claim.status) : null,
+            claimReference: claim?.referenceNumber ?? null,
             searchText: [
                 patient.fullNameEn,
                 patient.fullNameAr,
@@ -1262,10 +1476,18 @@ async function buildSnapshot(ctx: Ctx): Promise<FrontDeskSnapshot> {
 export async function getFrontDeskSnapshotAction(): Promise<
     FrontDeskActionResult<FrontDeskSnapshot>
 > {
-    return withSession("getFrontDeskSnapshotAction", async (ctx) => ({
-        success: true,
-        data: await buildSnapshot(ctx),
-    }));
+    return withSession("getFrontDeskSnapshotAction", async (ctx) => {
+        // Resolve claims that NPHIES left under review (bounded: never delays the snapshot for long).
+        await Promise.race([
+            pollPendingClaims(ctx),
+            new Promise<void>((resolve) => setTimeout(resolve, CLAIM_POLL_BUDGET_MS)),
+        ]);
+
+        return {
+            success: true,
+            data: await buildSnapshot(ctx),
+        };
+    });
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1812,14 +2034,24 @@ export async function updateAppointmentStatusAction(
             return invalid("The requested status is invalid.", "INVALID_STATUS");
         }
 
-        const current = await prisma.appointment.findFirst({
-            where: {
-                id: appointmentId,
-                organizationId: ctx.organizationId,
-                clinicId: { in: ctx.clinicIds },
-            },
-            select: { id: true, clinicId: true, status: true, isLocked: true, scheduledAt: true },
-        });
+        const [current, role] = await Promise.all([
+            prisma.appointment.findFirst({
+                where: {
+                    id: appointmentId,
+                    organizationId: ctx.organizationId,
+                    clinicId: { in: ctx.clinicIds },
+                },
+                select: {
+                    id: true,
+                    clinicId: true,
+                    status: true,
+                    isLocked: true,
+                    scheduledAt: true,
+                    startedAt: true,
+                },
+            }),
+            loadActorRole(ctx),
+        ]);
 
         if (!current) {
             return invalid(
@@ -1832,18 +2064,30 @@ export async function updateAppointmentStatusAction(
             return invalid("This appointment is locked and cannot be changed.", "LOCKED");
         }
 
-        if (!RECEPTION_TRANSITIONS[current.status].includes(next)) {
+        if (!allowedNextFor(current.status, role).includes(next)) {
+            // Completing the consultation is a clinical step (Doctor / Admin only).
+            if (
+                current.status === AppointmentStatus.IN_PROGRESS &&
+                next === AppointmentStatus.COMPLETED
+            ) {
+                return invalid(
+                    "Only the doctor or an administrator can complete a consultation.",
+                    "CLINICAL_ROLE_REQUIRED",
+                );
+            }
+
             return invalid(
                 "This status change is not allowed for the current visit state.",
                 "INVALID_TRANSITION",
             );
         }
 
-        // Payment gate: `-> WAITING` is only legal for a visit that already has a settled (reported)
-        // ZATCA invoice. The normal path is settleCheckInPaymentAction; this guard blocks every
-        // other way of reaching WAITING. The invoice is reached through the appointment relation
-        // (no top-level Invoice query, so the tenant guard on Invoice is never involved).
-        if (next === AppointmentStatus.WAITING) {
+        // Payment gate: `-> WAITING` and `-> IN_PROGRESS` ("In Clinic") are only legal for a visit
+        // that already has a settled (reported) ZATCA invoice. The normal path is
+        // settleCheckInPaymentAction; this guard blocks every other way of getting the patient into
+        // the waiting room / clinic. The invoice is reached through the appointment relation (no
+        // top-level Invoice query, so the tenant guard on Invoice is never involved).
+        if (next === AppointmentStatus.WAITING || next === AppointmentStatus.IN_PROGRESS) {
             const settled = await prisma.appointment.count({
                 where: {
                     id: current.id,
@@ -1855,7 +2099,9 @@ export async function updateAppointmentStatusAction(
 
             if (settled === 0) {
                 return invalid(
-                    "Payment and a ZATCA invoice are required before the patient can enter the waiting room.",
+                    next === AppointmentStatus.IN_PROGRESS
+                        ? "Payment and a ZATCA invoice are required before the patient can be marked In Clinic."
+                        : "Payment and a ZATCA invoice are required before the patient can enter the waiting room.",
                     "PAYMENT_REQUIRED",
                 );
             }
@@ -1874,7 +2120,12 @@ export async function updateAppointmentStatusAction(
             },
             data: {
                 status: next,
-                ...(next === AppointmentStatus.IN_PROGRESS ? { startedAt: now } : {}),
+                ...(next === AppointmentStatus.IN_PROGRESS
+                    ? { startedAt: current.startedAt ?? now }
+                    : {}),
+                ...(next === AppointmentStatus.COMPLETED
+                    ? { startedAt: current.startedAt ?? now, completedAt: now }
+                    : {}),
             },
         });
 
@@ -1890,7 +2141,12 @@ export async function updateAppointmentStatusAction(
             targetTable: "appointments",
             recordId: current.id,
             clinicId: current.clinicId,
-            metadata: { from: current.status, to: next, source: "front-desk" },
+            metadata: {
+                from: current.status,
+                to: next,
+                source: "front-desk",
+                role: role ?? "UNKNOWN",
+            },
         });
 
         revalidateFrontDesk();
@@ -2602,6 +2858,21 @@ async function loadSellerProfile(ctx: Ctx): Promise<ZatcaSellerProfile> {
 }
 
 /**
+ * Clinic logo for the printable invoice, resolved from the `center-branding/<organizationId>/`
+ * folder (public URL, signed URL or inline data URI) on every read. Never throws: a missing or
+ * unreadable logo simply makes the invoice show the clinic monogram.
+ */
+async function safeLogoUrl(ctx: Ctx): Promise<string | null> {
+    try {
+        return await resolveOrganizationLogoUrl(ctx.organizationId);
+    } catch (error) {
+        console.error("[safeLogoUrl]", error);
+
+        return null;
+    }
+}
+
+/**
  * Buyer identification of the simplified invoice (BT-46): Saudi citizens (VATEX-SA-HEA, 0%) are
  * identified by their national ID with scheme NAT (BR-KSA-49); residents by their Iqama with IQA.
  */
@@ -2717,7 +2988,9 @@ function buildReceipt(args: {
         sellerNameEn: seller.nameEn,
         sellerVatNumber: seller.vatNumber,
         sellerCrNumber: seller.crNumber,
-        sellerLogoUrl: seller.logoUrl,
+        // The logo is resolved fresh (data URI / signed URL) when the receipt is returned to the
+        // client; the persisted snapshot never stores it.
+        sellerLogoUrl: null,
         sellerPhone: seller.phone,
         sellerAddressAr: address.ar,
         sellerAddressEn: address.en,
@@ -2751,6 +3024,7 @@ function buildReceipt(args: {
         vatExempt: quote.isSaudi,
         qrPayload: args.qrPayload,
         claimReference: args.claimReference,
+        claim: null,
     };
 }
 
@@ -2776,9 +3050,423 @@ function readReceiptSnapshot(
     };
 }
 
+/* -------------------------------------------------------------------------- */
+/* NPHIES claim: auto-submitted once the patient's co-pay is paid             */
+/* -------------------------------------------------------------------------- */
+
+const claimAppointmentSelect = {
+    id: true,
+    clinicId: true,
+    patient: {
+        select: {
+            id: true,
+            nationalId: true,
+            identityType: true,
+            fullNameEn: true,
+            fullNameAr: true,
+            dateOfBirth: true,
+            gender: true,
+            insuranceProviderId: true,
+            insuranceMemberId: true,
+            insuranceProvider: { select: { nameEn: true, nameAr: true, nphiesPayerId: true } },
+            insurancePolicy: { select: { id: true, policyNumber: true, networkName: true } },
+        },
+    },
+    doctor: {
+        select: {
+            fullNameEn: true,
+            fullNameAr: true,
+            specialtyEn: true,
+            scfhsLicenseNumber: true,
+        },
+    },
+} satisfies Prisma.AppointmentSelect;
+
+interface ClaimInput {
+    appointmentId: string;
+    invoiceId: string;
+    invoiceNumber: string;
+    nationalId: string;
+    item: { code: string; ar: string; en: string };
+    feeC: number;
+    insuranceC: number;
+    patientC: number;
+    /** Member ID captured at settlement (falls back to the patient file). */
+    memberId: string | null;
+    eligibilityReference: string | null;
+}
+
+/** Identifiers saved in `nphies_transactions.requestPayload.link` (claim <-> visit / invoice / payer / class). */
+interface ClaimLink {
+    appointmentId: string;
+    invoiceId: string;
+    invoiceNumber: string;
+    patientId: string;
+    clinicId: string;
+    payerId: string;
+    policyId: string | null;
+    networkCode: string | null;
+    eligibilityReference: string | null;
+    serviceAmount: string;
+    insuranceShare: string;
+    patientShare: string;
+}
+
+interface BuiltClaim {
+    request: ClaimSubmissionRequest;
+    link: ClaimLink;
+}
+
+function claimStatusFromOutcome(outcome: ClaimSubmissionResult["outcome"]): ClaimStatusValue {
+    switch (outcome) {
+        case "complete":
+            return "APPROVED";
+        case "queued":
+            return "UNDER_REVIEW";
+        case "partial":
+            return "PARTIALLY_APPROVED";
+        case "error":
+            return "REJECTED";
+    }
+}
+
+function summarizeClaimResponse(
+    response: NphiesServiceResponse<ClaimSubmissionResult>,
+): ClaimSummary {
+    const result = response.result;
+
+    return {
+        reference: response.referenceNumber,
+        transactionId: response.transactionId,
+        status: result === null ? "FAILED" : claimStatusFromOutcome(result.outcome),
+        nphiesStatus: response.status,
+        mode: response.mode,
+        payableAmount: result?.payableAmount ?? 0,
+        rejectedAmount: result?.rejectedAmount ?? 0,
+        patientShare: result?.patientShare ?? 0,
+        messageEn: result?.justification ?? response.error?.messageEn ?? null,
+        messageAr: result?.justificationAr ?? response.error?.messageAr ?? null,
+        submittedAt: new Date().toISOString(),
+    };
+}
+
+/**
+ * Builds the HL7 FHIR R4 claim request (the facade turns it into the `Claim` bundle) from fresh,
+ * tenant-scoped data. The consultation claim is raised at check-in, so no diagnosis exists yet and
+ * none is invented; the doctor portal enriches the claim at the end of the consultation.
+ */
+async function loadClaimContext(ctx: Ctx, input: ClaimInput): Promise<BuiltClaim> {
+    const appointment = await prisma.appointment.findFirst({
+        where: {
+            id: input.appointmentId,
+            organizationId: ctx.organizationId,
+            clinicId: { in: ctx.clinicIds },
+        },
+        select: claimAppointmentSelect,
+    });
+
+    if (!appointment) {
+        throw new ActionFailure(
+            "The requested record could not be found. Refresh and try again.",
+            "RECORD_NOT_FOUND",
+        );
+    }
+
+    const patient = appointment.patient;
+    const provider = patient.insuranceProvider;
+    const memberId = input.memberId?.trim() || patient.insuranceMemberId?.trim() || "";
+
+    if (!patient.insuranceProviderId || !provider || memberId === "") {
+        throw new ActionFailure(
+            "The patient's insurance details are incomplete, so the claim cannot be built.",
+            "CLAIM_INSURANCE_INCOMPLETE",
+        );
+    }
+
+    const policy = patient.insurancePolicy;
+    const dateOfBirth = patient.dateOfBirth ? patient.dateOfBirth.toISOString().slice(0, 10) : null;
+    const gender = patient.gender === "MALE" ? "male" : patient.gender === "FEMALE" ? "female" : null;
+
+    const request: ClaimSubmissionRequest = {
+        organizationId: ctx.organizationId,
+        patient: {
+            nationalId: patient.nationalId.trim(),
+            identityType: patient.identityType,
+            fullNameEn: patient.fullNameEn,
+            fullNameAr: patient.fullNameAr,
+            ...(dateOfBirth ? { dateOfBirth } : {}),
+            ...(gender ? { gender } : {}),
+            insuranceMemberId: memberId,
+            ...(policy?.policyNumber ? { insurancePolicyNumber: policy.policyNumber } : {}),
+        },
+        payer: {
+            ...(provider.nphiesPayerId ? { nphiesPayerId: provider.nphiesPayerId } : {}),
+            nameEn: provider.nameEn,
+            nameAr: provider.nameAr,
+        },
+        practitioner: {
+            fullNameEn: appointment.doctor.fullNameEn,
+            fullNameAr: appointment.doctor.fullNameAr,
+            scfhsLicenseNumber: appointment.doctor.scfhsLicenseNumber,
+            specialty: appointment.doctor.specialtyEn,
+        },
+        diagnoses: [],
+        items: [
+            {
+                code: input.item.code,
+                nameEn: input.item.en,
+                nameAr: input.item.ar,
+                category: "consultation",
+                quantity: 1,
+                unitPrice: fromCents(input.feeC),
+            },
+        ],
+    };
+
+    return {
+        request,
+        link: {
+            appointmentId: appointment.id,
+            invoiceId: input.invoiceId,
+            invoiceNumber: input.invoiceNumber,
+            patientId: patient.id,
+            clinicId: appointment.clinicId,
+            payerId: patient.insuranceProviderId,
+            policyId: policy?.id ?? null,
+            networkCode: policy?.networkName ?? null,
+            eligibilityReference: input.eligibilityReference,
+            serviceAmount: centsToDecimal(input.feeC),
+            insuranceShare: centsToDecimal(input.insuranceC),
+            patientShare: centsToDecimal(input.patientC),
+        },
+    };
+}
+
+/** Saves the visit / invoice / payer / class / network links inside the claim's audit row. */
+async function linkClaimTransaction(
+    ctx: Ctx,
+    transactionId: string | null,
+    link: ClaimLink,
+): Promise<void> {
+    if (!transactionId) return;
+
+    try {
+        const row = await prisma.nphiesTransaction.findFirst({
+            where: { id: transactionId, organizationId: ctx.organizationId },
+            select: { requestPayload: true },
+        });
+
+        if (!row || !isJsonObject(row.requestPayload)) return;
+
+        await prisma.nphiesTransaction.updateMany({
+            where: { id: transactionId, organizationId: ctx.organizationId },
+            data: { requestPayload: toJson({ ...row.requestPayload, link }) },
+        });
+    } catch (error) {
+        console.error("[linkClaimTransaction]", error);
+    }
+}
+
+function describeClaimFailure(error: unknown): { code: string; messageEn: string; messageAr: string } {
+    if (error instanceof ActionFailure) {
+        return {
+            code: error.code,
+            messageEn: error.message,
+            messageAr: "تعذّر تجهيز مطالبة التأمين لإرسالها إلى نفيس",
+        };
+    }
+
+    if (error instanceof NphiesConfigurationError) {
+        return {
+            code: "NPHIES_CONFIGURATION",
+            messageEn: "NPHIES is not configured correctly for this center.",
+            messageAr: "إعدادات منصة نفيس غير مكتملة لهذا المركز",
+        };
+    }
+
+    return {
+        code: "CLAIM_SUBMISSION_FAILED",
+        messageEn: "The claim could not be sent to NPHIES.",
+        messageAr: "تعذّر إرسال المطالبة إلى منصة نفيس",
+    };
+}
+
+/**
+ * Records a claim that could not be sent as an ERROR claim row (type CLAIM), so the live feed and
+ * the queue show it and the desk can retry. Never throws.
+ */
+async function recordClaimFailure(
+    ctx: Ctx,
+    input: ClaimInput,
+    failureInfo: { code: string; messageEn: string; messageAr: string },
+    built: BuiltClaim | null,
+): Promise<{ reference: string; transactionId: string } | null> {
+    try {
+        const compactDate = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+        const reference = `CLM-${compactDate}-${randomUUID().slice(0, 8).toUpperCase()}`;
+
+        const row = await prisma.nphiesTransaction.create({
+            data: {
+                organizationId: ctx.organizationId,
+                transactionType: NphiesTransactionType.CLAIM,
+                referenceNumber: reference,
+                patientNationalId: input.nationalId.slice(0, 20),
+                requestPayload: toJson({
+                    portalRequest: built?.request ?? null,
+                    fhirBundle: null,
+                    ...(built ? { link: built.link } : {}),
+                }),
+                responsePayload: toJson({
+                    portalResult: null,
+                    error: {
+                        code: failureInfo.code,
+                        messageEn: failureInfo.messageEn,
+                        messageAr: failureInfo.messageAr,
+                        issues: [],
+                    },
+                    fhirBundle: null,
+                }),
+                status: NphiesTransactionStatus.ERROR,
+                mode: currentNphiesMode(),
+                latencyMs: 0,
+            },
+            select: { id: true },
+        });
+
+        return { reference, transactionId: row.id };
+    } catch (error) {
+        console.error("[recordClaimFailure]", error);
+
+        return null;
+    }
+}
+
+/**
+ * Submits the insurer's share to NPHIES (`NPHIES_MODE`: simulator or production, same FHIR R4
+ * payload) and persists the outcome. NEVER throws: the patient's payment is already final, so any
+ * problem becomes a FAILED claim that can be retried.
+ */
+async function submitClaimForVisit(ctx: Ctx, input: ClaimInput): Promise<ClaimSummary> {
+    let built: BuiltClaim | null = null;
+
+    try {
+        built = await loadClaimContext(ctx, input);
+
+        const response = await nphies.submitClaim(built.request);
+
+        await linkClaimTransaction(ctx, response.transactionId, built.link);
+
+        await writeAudit(ctx, {
+            actionType: AuditActionType.CREATE,
+            targetTable: "nphies_transactions",
+            recordId: response.transactionId ?? input.invoiceId,
+            clinicId: built.link.clinicId,
+            metadata: {
+                type: "CLAIM",
+                source: "front-desk-claim-auto-submit",
+                status: response.status,
+                mode: response.mode,
+                referenceNumber: response.referenceNumber,
+                invoiceId: input.invoiceId,
+                appointmentId: input.appointmentId,
+            },
+        });
+
+        return summarizeClaimResponse(response);
+    } catch (error) {
+        console.error("[submitClaimForVisit]", error);
+
+        const info = describeClaimFailure(error);
+        const recorded = await recordClaimFailure(ctx, input, info, built);
+
+        return {
+            reference: recorded?.reference ?? null,
+            transactionId: recorded?.transactionId ?? null,
+            status: "FAILED",
+            nphiesStatus: NphiesTransactionStatus.ERROR,
+            mode: currentNphiesMode(),
+            payableAmount: 0,
+            rejectedAmount: 0,
+            patientShare: 0,
+            messageEn: info.messageEn,
+            messageAr: info.messageAr,
+            submittedAt: new Date().toISOString(),
+        };
+    }
+}
+
+/** Writes the claim state into the persisted receipt snapshot (best-effort, never throws). */
+async function attachClaimToSnapshot(
+    ctx: Ctx,
+    transmissionId: string,
+    claim: ClaimSummary,
+): Promise<void> {
+    try {
+        const row = await prisma.zatcaTransmission.findFirst({
+            where: { id: transmissionId, organizationId: ctx.organizationId },
+            select: { messages: true },
+        });
+
+        if (!row || !isJsonObject(row.messages ?? undefined)) return;
+
+        const messages = row.messages as Prisma.JsonObject;
+        const receipt = messages["receipt"];
+
+        if (!isJsonObject(receipt)) return;
+
+        await prisma.zatcaTransmission.updateMany({
+            where: { id: transmissionId, organizationId: ctx.organizationId },
+            data: {
+                messages: toJson({
+                    ...messages,
+                    receipt: { ...receipt, claimReference: claim.reference, claim },
+                }),
+            },
+        });
+    } catch (error) {
+        console.error("[attachClaimToSnapshot]", error);
+    }
+}
+
+/** Brings a stored claim summary up to date with the claim row (status moves after polling). */
+async function refreshClaimSummary(
+    ctx: Ctx,
+    claim: ClaimSummary | null,
+): Promise<ClaimSummary | null> {
+    if (!claim || !claim.reference) return claim;
+
+    try {
+        const row = await prisma.nphiesTransaction.findFirst({
+            where: {
+                organizationId: ctx.organizationId,
+                transactionType: NphiesTransactionType.CLAIM,
+                referenceNumber: claim.reference,
+            },
+            orderBy: { createdAt: "desc" },
+            select: { status: true },
+        });
+
+        if (!row) return claim;
+
+        const status =
+            row.status === NphiesTransactionStatus.ERROR
+                ? claim.status === "REJECTED"
+                    ? "REJECTED"
+                    : "FAILED"
+                : queueClaimStatus(row.status);
+
+        return { ...claim, status, nphiesStatus: row.status };
+    } catch (error) {
+        console.error("[refreshClaimSummary]", error);
+
+        return claim;
+    }
+}
+
 /**
  * Steps 1-5 of the ZATCA pipeline plus the strict payment gate. The visit moves to WAITING only
  * after the invoice was REPORTED to ZATCA; any earlier failure leaves it SCHEDULED and unpaid.
+ * Step 6: once the visit is WAITING, the insurer's share is submitted to NPHIES as a claim.
  */
 export async function settleCheckInPaymentAction(
     input: SettleCheckInInput,
@@ -2856,7 +3544,6 @@ export async function settleCheckInPaymentAction(
 
         const { amounts } = resolved;
         const vatExempt = resolved.quote.isSaudi;
-        const mode = currentNphiesMode();
         const buyerName = resolved.quote.patientNameAr || resolved.quote.patientNameEn;
 
         // Step 2 + 3 - reserve the tenant-scoped UUID / ICV / PIH, build the UBL 2.1 XML, hash,
@@ -3056,16 +3743,8 @@ export async function settleCheckInPaymentAction(
             );
         }
 
-        // Step 5 - persistence: transmission log (REPORTED + receipt snapshot), pending NPHIES
-        // claim for the insurer share, and only now the move to WAITING.
-        let claimReference: string | null = null;
-
-        if (resolved.claim && amounts.insuranceC > 0) {
-            const compactDate = reserved.issuedAt.toISOString().slice(0, 10).replace(/-/g, "");
-
-            claimReference = `CLM-${compactDate}-${randomUUID().slice(0, 8).toUpperCase()}`;
-        }
-
+        // Step 5 - persistence: transmission log (REPORTED + receipt snapshot) and only now the
+        // move to WAITING. The insurer's claim is submitted afterwards (step 6).
         const receipt = buildReceipt({
             resolved,
             seller,
@@ -3078,7 +3757,7 @@ export async function settleCheckInPaymentAction(
             environment,
             status: "REPORTED",
             qrPayload: reserved.signed.qrPayload,
-            claimReference,
+            claimReference: null,
         });
 
         try {
@@ -3112,44 +3791,6 @@ export async function settleCheckInPaymentAction(
             await withSerializableRetry(() =>
                 prisma.$transaction(
                     async (tx) => {
-                        if (resolved.claim && claimReference) {
-                            await tx.nphiesTransaction.create({
-                                data: {
-                                    organizationId: ctx.organizationId,
-                                    transactionType: NphiesTransactionType.CLAIM,
-                                    referenceNumber: claimReference,
-                                    patientNationalId: resolved.nationalId,
-                                    requestPayload: {
-                                        portalRequest: {
-                                            kind: "CONSULTATION_CLAIM",
-                                            appointmentId,
-                                            invoiceId: reserved.invoiceId,
-                                            invoiceNumber: reserved.invoiceNumber,
-                                            doctorId: resolved.doctorId,
-                                            payerNphiesId: resolved.claim.payerNphiesId,
-                                            payerNameEn: resolved.claim.payerNameEn,
-                                            memberId: resolved.claim.memberId,
-                                            policyNumber: resolved.claim.policyNumber,
-                                            eligibilityReference: resolved.claim.nphiesReference,
-                                            currency: "SAR",
-                                            serviceAmount: centsToDecimal(amounts.feeC),
-                                            insuranceShare: centsToDecimal(amounts.insuranceC),
-                                            patientShare: centsToDecimal(amounts.patientC),
-                                        },
-                                        fhirBundle: null,
-                                    },
-                                    responsePayload: {
-                                        portalResult: { state: "pending-submission" },
-                                        error: null,
-                                        fhirBundle: null,
-                                    },
-                                    status: NphiesTransactionStatus.QUEUED,
-                                    mode,
-                                    latencyMs: 0,
-                                },
-                            });
-                        }
-
                         // Only now (invoice reported + payment recorded) does the visit enter the
                         // waiting room.
                         const moved = await tx.appointment.updateMany({
@@ -3188,7 +3829,6 @@ export async function settleCheckInPaymentAction(
                                         insuranceConverted: resolved.quote.insuranceConverted,
                                         totalPaid: centsToDecimal(amounts.totalC),
                                         zatcaEnvironment: environment,
-                                        claimReference,
                                     },
                                 },
                             });
@@ -3226,16 +3866,50 @@ export async function settleCheckInPaymentAction(
             throw error;
         }
 
+        // Step 6 - the patient's co-pay is paid: submit the insurer's share to NPHIES as a FHIR R4
+        // claim (simulator or production, depending on NPHIES_MODE). The outcome is persisted in
+        // `nphies_transactions` (Live NPHIES Feed) and in the receipt snapshot. A failure here never
+        // undoes the payment: it is stored as a FAILED claim and can be retried.
+        let claim: ClaimSummary | null = null;
+
+        if (resolved.claim && amounts.insuranceC > 0) {
+            claim = await submitClaimForVisit(ctx, {
+                appointmentId,
+                invoiceId: reserved.invoiceId,
+                invoiceNumber: reserved.invoiceNumber,
+                nationalId: resolved.nationalId,
+                item: resolved.item,
+                feeC: amounts.feeC,
+                insuranceC: amounts.insuranceC,
+                patientC: amounts.patientC,
+                memberId: resolved.claim.memberId,
+                eligibilityReference: resolved.claim.nphiesReference,
+            });
+
+            await attachClaimToSnapshot(ctx, reserved.transmissionId, claim);
+        }
+
+        const logoUrl = await safeLogoUrl(ctx);
+
         revalidateFrontDesk();
 
-        return { success: true, data: receipt };
+        return {
+            success: true,
+            data: {
+                ...receipt,
+                sellerLogoUrl: logoUrl,
+                claimReference: claim?.reference ?? null,
+                claim,
+            },
+        };
     });
 }
 
 /**
  * Re-opens the printable Simplified Tax Invoice of a settled visit ("View Invoice"). Reads the
  * receipt snapshot saved with the reported ZATCA transmission (the invoice is reached through
- * its transmission, never through a top-level Invoice query).
+ * its transmission, never through a top-level Invoice query). The clinic logo and the claim state
+ * are resolved fresh, so an old invoice always shows the current logo and claim status.
  */
 export async function getInvoiceReceiptAction(
     invoiceId: string,
@@ -3284,6 +3958,133 @@ export async function getInvoiceReceiptAction(
             );
         }
 
-        return { success: true, data: receipt };
+        const [logoUrl, claim] = await Promise.all([
+            safeLogoUrl(ctx),
+            refreshClaimSummary(ctx, receipt.claim ?? null),
+        ]);
+
+        return {
+            success: true,
+            data: {
+                ...receipt,
+                sellerLogoUrl: logoUrl,
+                claimReference: claim?.reference ?? receipt.claimReference ?? null,
+                claim,
+            },
+        };
+    });
+}
+
+/**
+ * Re-sends the insurance claim of a paid, insured invoice whose claim could not be submitted
+ * (status FAILED, e.g. NPHIES unreachable or not configured at the time). Refuses when a claim is
+ * already under review / adjudicated, so a visit never produces two live claims.
+ */
+export async function retryClaimSubmissionAction(
+    invoiceId: string,
+): Promise<FrontDeskActionResult<ClaimSummary>> {
+    return withSession("retryClaimSubmissionAction", async (ctx) => {
+        const id = cleanText(invoiceId);
+
+        if (!validUuid(id)) return invalid("The selected invoice is invalid.", "INVALID_INVOICE");
+
+        const lockKey = `${ctx.organizationId}:${id}`;
+
+        if (claimRetryLocks.has(lockKey)) {
+            return invalid("This claim is already being sent. Wait a moment.", "CLAIM_IN_PROGRESS");
+        }
+
+        claimRetryLocks.add(lockKey);
+
+        try {
+            const transmission = await prisma.zatcaTransmission.findFirst({
+                where: {
+                    organizationId: ctx.organizationId,
+                    invoiceId: id,
+                    status: { in: [ZatcaResponseStatus.REPORTED, ZatcaResponseStatus.CLEARED] },
+                },
+                orderBy: [{ submittedAt: "desc" }, { id: "desc" }],
+                select: {
+                    id: true,
+                    status: true,
+                    environment: true,
+                    messages: true,
+                    invoice: { select: { clinicId: true, appointmentId: true } },
+                },
+            });
+
+            if (
+                !transmission ||
+                !transmission.invoice ||
+                !ctx.clinicIds.includes(transmission.invoice.clinicId)
+            ) {
+                return invalid(
+                    "No ZATCA invoice snapshot is available for this visit.",
+                    "RECEIPT_UNAVAILABLE",
+                );
+            }
+
+            const receipt = readReceiptSnapshot(
+                transmission.messages,
+                transmission.status,
+                transmission.environment,
+            );
+            const appointmentId = transmission.invoice.appointmentId;
+
+            if (
+                !receipt ||
+                !appointmentId ||
+                receipt.billingMode !== "INSURED" ||
+                receipt.insuranceShare <= 0
+            ) {
+                return invalid("This invoice has no insurance claim to submit.", "NO_CLAIM_REQUIRED");
+            }
+
+            const current = await refreshClaimSummary(ctx, receipt.claim ?? null);
+
+            if (current && current.status !== "FAILED") {
+                return invalid(
+                    "A claim was already submitted for this invoice.",
+                    "CLAIM_ALREADY_SUBMITTED",
+                );
+            }
+
+            const patient = await prisma.patient.findFirst({
+                where: {
+                    organizationId: ctx.organizationId,
+                    clinicId: { in: ctx.clinicIds },
+                    appointments: { some: { id: appointmentId, organizationId: ctx.organizationId } },
+                },
+                select: { nationalId: true },
+            });
+
+            if (!patient) {
+                return invalid(
+                    "The requested record could not be found. Refresh and try again.",
+                    "RECORD_NOT_FOUND",
+                );
+            }
+
+            const claim = await submitClaimForVisit(ctx, {
+                appointmentId,
+                invoiceId: id,
+                invoiceNumber: receipt.invoiceNumber,
+                nationalId: patient.nationalId.trim(),
+                item: { code: receipt.itemCode, ar: receipt.itemNameAr, en: receipt.itemNameEn },
+                feeC: toCents(receipt.consultationFee),
+                insuranceC: toCents(receipt.insuranceShare),
+                patientC: toCents(receipt.patientShare),
+                memberId: null,
+                eligibilityReference: null,
+            });
+
+            await attachClaimToSnapshot(ctx, transmission.id, claim);
+
+            revalidateFrontDesk();
+
+            return { success: true, data: claim };
+        } finally {
+            claimRetryLocks.delete(lockKey);
+        }
     });
 }

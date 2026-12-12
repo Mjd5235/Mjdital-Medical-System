@@ -14,10 +14,15 @@
 //                  Closing the modal without paying leaves the visit SCHEDULED.
 //   3. Settle    - "Confirm Payment & Issue ZATCA" runs the 5-step ZATCA Phase 2 pipeline on the
 //                  server (certificate pre-flight, UBL XML, signature + QR, reporting, persistence)
-//                  and only then moves the visit SCHEDULED -> WAITING.
+//                  and only then moves the visit SCHEDULED -> WAITING. For an insured visit the
+//                  server then submits the insurer's share to NPHIES as a FHIR R4 claim; the page
+//                  optimistically shows the new claim in the Live NPHIES Feed and on the row.
 //   4. Waiting   - the visit appears in the live queue / doctor's queue; the modal closes, the
 //                  queue and KPIs refresh and the printable ZATCA Simplified Tax Invoice opens.
 //                  "View Invoice" on any paid row re-opens the same printable invoice.
+//   5. In Clinic - Reception marks the arrived, paid patient "In Clinic" with one click
+//                  (optimistic; the server enforces the payment gate and the role rules).
+//                  Completing the consultation is clinical (Doctor / Admin only).
 //   Cancel / No-show use a brand-matched confirmation modal (no native confirm()).
 //
 // Appointment entry points (two separate flows):
@@ -83,9 +88,12 @@ import ReceptionSidebar from "@/components/ReceptionSidebar/Sidebar";
 import ReceptionHeader from "@/components/ReceptionHeader/Header";
 import {
     getFrontDeskSnapshotAction,
+    retryClaimSubmissionAction,
     updateAppointmentStatusAction,
     verifyAppointmentNphiesAction,
+    type ClaimStatusValue,
     type CoverageState,
+    type FrontDeskKpis,
     type FrontDeskSnapshot,
     type NphiesFeedItem,
     type QueueItem,
@@ -116,6 +124,7 @@ import {
     tealButton,
     type Messages,
 } from "./FrontDeskShared";
+import { extras } from "./FrontDeskExtras";
 
 const PAGE_SIZE = 8;
 const FRONT_DESK_HREF = "/reception";
@@ -125,6 +134,7 @@ const TOAST_MS = 6000;
 const TOAST_ACTION_MS = 14_000;
 const MAX_TOASTS = 3;
 const CLINIC_ALL = "ALL";
+const FEED_LIMIT = 12;
 
 type QueueTab = "ALL" | "SCHEDULED" | "WAITING" | "IN_CLINIC" | "COMPLETED";
 type LiveMode = "connecting" | "realtime" | "polling";
@@ -140,6 +150,7 @@ type PrimaryAction =
     | "VERIFY"
     | "CREATE_INVOICE"
     | "VIEW_INVOICE"
+    | "IN_CLINIC"
     | "CHECKED_IN"
     | null;
 type MenuItem = {
@@ -186,7 +197,12 @@ function primaryActionOf(item: QueueItem): PrimaryAction {
             // the primary action for a visit that is waiting to be settled.
             return "CHECK_IN";
         case "WAITING":
-            return needsVerify ? "VERIFY" : "CHECKED_IN";
+            if (needsVerify) return "VERIFY";
+
+            // Reception marks the arrived, paid patient "In Clinic" with one click.
+            return item.allowedNext.includes("IN_PROGRESS") && !item.isLocked
+                ? "IN_CLINIC"
+                : "CHECKED_IN";
         default:
             return null;
     }
@@ -217,14 +233,24 @@ const COVERAGE_STYLES: Record<Exclude<CoverageState, "CASH">, string> = {
     NOT_VERIFIED: "text-slate-500 dark:text-slate-400",
 };
 
-function statusToast(next: AppointmentStatus, t: Messages): string {
+const CLAIM_STYLES: Record<ClaimStatusValue, string> = {
+    UNDER_REVIEW: "text-amber-600 dark:text-amber-400",
+    APPROVED: "text-emerald-600 dark:text-emerald-400",
+    PARTIALLY_APPROVED: "text-sky-600 dark:text-sky-400",
+    REJECTED: "text-rose-600 dark:text-rose-400",
+    FAILED: "text-rose-600 dark:text-rose-400",
+};
+
+function statusToast(next: AppointmentStatus, t: Messages, locale: Locale): string {
     switch (next) {
         case "WAITING":
             return t.toastCheckedIn;
         case "CONFIRMED":
             return t.toastConfirmed;
         case "IN_PROGRESS":
-            return t.toastSentToClinic;
+            return extras[locale].toastInClinic;
+        case "COMPLETED":
+            return extras[locale].toastCompleted;
         case "CANCELLED":
             return t.toastCancelled;
         case "NO_SHOW":
@@ -232,6 +258,20 @@ function statusToast(next: AppointmentStatus, t: Messages): string {
         default:
             return t.toastCheckedIn;
     }
+}
+
+/** Recomputes the queue-derived KPI counters after an optimistic change. */
+function withQueueKpis(kpis: FrontDeskKpis, queue: QueueItem[]): FrontDeskKpis {
+    return {
+        ...kpis,
+        totalToday: queue.length,
+        completed: queue.filter((entry) => entry.status === "COMPLETED").length,
+        upcoming: queue.filter(
+            (entry) => entry.status === "SCHEDULED" || entry.status === "CONFIRMED",
+        ).length,
+        waiting: queue.filter((entry) => entry.status === "WAITING").length,
+        pendingBilling: queue.filter((entry) => entry.invoiceId === null).length,
+    };
 }
 
 /* ------------------------------------------------------------------ */
@@ -440,6 +480,42 @@ function PaymentHint({ item, t }: { item: QueueItem; t: Messages }) {
     }
 
     return null;
+}
+
+/** NPHIES claim state of a paid insured visit, with a retry link when the claim was not sent. */
+function ClaimHint({
+    item,
+    locale,
+    onRetry,
+}: {
+    item: QueueItem;
+    locale: Locale;
+    onRetry: () => void;
+}) {
+    if (!item.claimStatus) return null;
+
+    const copy = extras[locale];
+
+    return (
+        <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1">
+            <p
+                className={`inline-flex items-center gap-1 text-xs font-medium ${CLAIM_STYLES[item.claimStatus]}`}
+            >
+                <ShieldCheck className="h-3.5 w-3.5" />
+                {copy.claimStatusLabels[item.claimStatus]}
+            </p>
+
+            {item.claimStatus === "FAILED" && item.invoiceId && (
+                <button
+                    type="button"
+                    onClick={onRetry}
+                    className="text-xs font-semibold text-teal-600 underline transition hover:text-teal-500 dark:text-teal-400"
+                >
+                    {copy.retryClaim}
+                </button>
+            )}
+        </div>
+    );
 }
 
 function CoverageCell({
@@ -784,6 +860,36 @@ export default function FrontDeskToday({ initialLocale }: { initialLocale: Local
 
     const liveMode = useLiveRefresh(snapshot?.organizationId ?? null, refresh);
 
+    /* ------------------------- optimistic updates ----------------------- */
+
+    /** Applies a local change to the snapshot; the next server read replaces it with the truth. */
+    const mutateSnapshot = useCallback(
+        (mutator: (current: FrontDeskSnapshot) => FrontDeskSnapshot) => {
+            const current = snapshotRef.current;
+
+            if (!current) return;
+
+            const next = mutator(current);
+
+            snapshotRef.current = next;
+            setSnapshot(next);
+        },
+        [],
+    );
+
+    const patchQueueItem = useCallback(
+        (id: string, patch: Partial<QueueItem>) => {
+            mutateSnapshot((current) => {
+                const queue = current.queue.map((entry) =>
+                    entry.id === id ? { ...entry, ...patch } : entry,
+                );
+
+                return { ...current, queue, kpis: withQueueKpis(current.kpis, queue) };
+            });
+        },
+        [mutateSnapshot],
+    );
+
     /* ------------------------------ derived ----------------------------- */
 
     const deferredQuery = useDeferredValue(query);
@@ -912,10 +1018,16 @@ export default function FrontDeskToday({ initialLocale }: { initialLocale: Local
     async function changeStatus(item: QueueItem, next: AppointmentStatus) {
         setBusyId(item.id);
 
+        // Optimistic: the row moves immediately; the refresh in `finally` restores the server
+        // truth if the action is refused (payment gate, role rule, conflict).
+        if (next === "IN_PROGRESS" || next === "COMPLETED" || next === "CONFIRMED" || item.paid) {
+            patchQueueItem(item.id, { status: next, allowedNext: [] });
+        }
+
         try {
             const outcome = await applyStatus(item, next);
 
-            if (outcome.ok) pushToast("success", statusToast(next, tRef.current));
+            if (outcome.ok) pushToast("success", statusToast(next, tRef.current, locale));
             else pushToast("error", outcome.error ?? tRef.current.failed);
         } finally {
             setBusyId(null);
@@ -976,6 +1088,52 @@ export default function FrontDeskToday({ initialLocale }: { initialLocale: Local
         }
     }
 
+    /** Re-sends a claim that could not be submitted to NPHIES (status "Claim not sent"). */
+    const retryClaim = useCallback(
+        async (invoiceId: string) => {
+            const copy = extras[locale];
+
+            try {
+                const result = await retryClaimSubmissionAction(invoiceId);
+
+                if (result.success && result.data) {
+                    const claim = result.data;
+
+                    if (claim.status === "FAILED") {
+                        pushToast("error", copy.toastClaimRetryFailed);
+                    } else {
+                        pushToast(
+                            "success",
+                            fill(copy.toastClaimRetried, {
+                                ref: claim.reference ? shortRef(claim.reference) : "",
+                                status: copy.claimStatusLabels[claim.status],
+                            }),
+                        );
+                    }
+                } else {
+                    pushToast("error", actionErrorMessage(tRef.current, result.code, result.error));
+                }
+            } catch {
+                pushToast("error", tRef.current.failed);
+            } finally {
+                await refresh();
+            }
+        },
+        [locale, pushToast, refresh],
+    );
+
+    async function retryClaimRow(item: QueueItem) {
+        if (!item.invoiceId) return;
+
+        setBusyId(item.id);
+
+        try {
+            await retryClaim(item.invoiceId);
+        } finally {
+            setBusyId(null);
+        }
+    }
+
     /** Cancel / No-show open the brand-matched confirmation modal; other moves run directly. */
     function confirmThenChange(item: QueueItem, next: AppointmentStatus) {
         if (next === "CANCELLED" || next === "NO_SHOW") {
@@ -1006,7 +1164,7 @@ export default function FrontDeskToday({ initialLocale }: { initialLocale: Local
 
         if (outcome.ok) {
             setConfirmTarget(null);
-            pushToast("success", statusToast(next, tRef.current));
+            pushToast("success", statusToast(next, tRef.current, locale));
         } else {
             setConfirmError(outcome.error ?? tRef.current.failed);
         }
@@ -1025,9 +1183,11 @@ export default function FrontDeskToday({ initialLocale }: { initialLocale: Local
         if (item.isLocked) return [];
 
         const entries: MenuItem[] = [];
+        const copy = extras[locale];
 
         for (const next of item.allowedNext) {
             if (next === "WAITING" && primary === "CHECK_IN") continue;
+            if (next === "IN_PROGRESS" && primary === "IN_CLINIC") continue;
 
             const base = { key: next, onSelect: () => confirmThenChange(item, next) };
 
@@ -1039,7 +1199,10 @@ export default function FrontDeskToday({ initialLocale }: { initialLocale: Local
                     entries.push({ ...base, label: t.menuCheckIn, tone: "default" });
                     break;
                 case "IN_PROGRESS":
-                    entries.push({ ...base, label: t.menuSendToClinic, tone: "default" });
+                    entries.push({ ...base, label: copy.markInClinic, tone: "default" });
+                    break;
+                case "COMPLETED":
+                    entries.push({ ...base, label: copy.markCompleted, tone: "default" });
                     break;
                 case "CANCELLED":
                     entries.push({ ...base, label: t.menuCancel, tone: "danger" });
@@ -1087,18 +1250,82 @@ export default function FrontDeskToday({ initialLocale }: { initialLocale: Local
 
     const timezone = snapshot?.timezone ?? "Asia/Riyadh";
 
-    /** Payment + ZATCA reporting succeeded: close the settlement, refresh and open the invoice. */
+    /**
+     * Payment + ZATCA reporting succeeded: close the settlement, show the visit as paid / waiting
+     * and the new NPHIES claim in the live feed right away (optimistic), refresh and open the invoice.
+     */
     const handleSettled = useCallback(
         (receipt: SettlementReceipt) => {
             const current = tRef.current;
+            const copy = extras[locale];
             const name = locale === "ar" ? receipt.patientNameAr : receipt.patientNameEn;
+            const claim = receipt.claim ?? null;
 
             setSettleId(null);
             setReceiptView({ receipt, invoiceId: receipt.invoiceId });
+
+            mutateSnapshot((snap) => {
+                const queueNext = snap.queue.map(
+                    (entry): QueueItem =>
+                        entry.id === receipt.appointmentId
+                            ? {
+                                ...entry,
+                                status: "WAITING",
+                                allowedNext: [],
+                                invoiceId: receipt.invoiceId,
+                                paid: true,
+                                claimStatus: claim?.status ?? null,
+                                claimReference: claim?.reference ?? null,
+                            }
+                            : entry,
+                );
+
+                let feed = snap.feed;
+
+                if (claim && claim.reference) {
+                    const entry: NphiesFeedItem = {
+                        id: claim.transactionId ?? `optimistic-${claim.reference}`,
+                        transactionType: "CLAIM",
+                        status: claim.nphiesStatus,
+                        referenceNumber: claim.reference,
+                        patientNameEn: receipt.patientNameEn,
+                        patientNameAr: receipt.patientNameAr,
+                        copayPercentage: null,
+                        policyInactive: false,
+                        createdAt: claim.submittedAt,
+                    };
+
+                    feed = [entry, ...snap.feed.filter((row) => row.id !== entry.id)].slice(
+                        0,
+                        FEED_LIMIT,
+                    );
+                }
+
+                return { ...snap, queue: queueNext, feed, kpis: withQueueKpis(snap.kpis, queueNext) };
+            });
+
             pushToast("success", fill(current.ckToastPaid, { name }));
+
+            if (claim) {
+                if (claim.status === "FAILED") {
+                    pushToast("error", copy.toastClaimFailed, {
+                        label: copy.retryClaim,
+                        onClick: () => void retryClaim(receipt.invoiceId),
+                    });
+                } else {
+                    pushToast(
+                        "info",
+                        fill(copy.toastClaimSubmitted, {
+                            ref: claim.reference ? shortRef(claim.reference) : "",
+                            status: copy.claimStatusLabels[claim.status],
+                        }),
+                    );
+                }
+            }
+
             void refresh();
         },
-        [locale, pushToast, refresh],
+        [locale, mutateSnapshot, pushToast, refresh, retryClaim],
     );
 
     const handleRegisterFromModal = useCallback(() => {
@@ -1492,6 +1719,11 @@ export default function FrontDeskToday({ initialLocale }: { initialLocale: Local
                                                                         <td className="px-4 py-4 align-middle">
                                                                             <StatusPill status={item.status} t={t} />
                                                                             <PaymentHint item={item} t={t} />
+                                                                            <ClaimHint
+                                                                                item={item}
+                                                                                locale={locale}
+                                                                                onRetry={() => void retryClaimRow(item)}
+                                                                            />
                                                                         </td>
 
                                                                         <td className="px-4 py-4 align-middle">
@@ -1517,6 +1749,16 @@ export default function FrontDeskToday({ initialLocale }: { initialLocale: Local
                                                                                                 className="inline-flex h-10 items-center whitespace-nowrap rounded-lg border border-teal-500 px-4 text-sm font-semibold text-teal-600 transition hover:bg-teal-600/10 focus:outline-none focus:ring-2 focus:ring-teal-500 dark:text-teal-400"
                                                                                             >
                                                                                                 {t.verifyNphies}
+                                                                                            </button>
+                                                                                        )}
+
+                                                                                        {primary === "IN_CLINIC" && (
+                                                                                            <button
+                                                                                                type="button"
+                                                                                                onClick={() => void changeStatus(item, "IN_PROGRESS")}
+                                                                                                className="inline-flex h-10 items-center whitespace-nowrap rounded-lg bg-teal-600 px-4 text-sm font-semibold text-white transition hover:bg-teal-500 focus:outline-none focus:ring-2 focus:ring-teal-500"
+                                                                                            >
+                                                                                                {extras[locale].markInClinic}
                                                                                             </button>
                                                                                         )}
 
