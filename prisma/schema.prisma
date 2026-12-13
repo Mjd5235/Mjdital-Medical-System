@@ -14,11 +14,16 @@
 //   app/admin/insurance/policies/policies.tsx
 //   src/lib/nphies/*                   (discovery eligibility: types, fhir-builder, simulator, production, index)
 //   app/(reception)/reception/patients/actions.ts + patients.tsx
+//   app/(reception)/reception/appointments/actions.ts + appointments.tsx   (Clinic Appointments & Shift Schedule)
 //
 // SETUP
 // 1) npx prisma migrate dev --name standard_network_classes
 // 1b) npx prisma migrate dev --name patient_eligibility_snapshot
 //     (adds enum patient_eligibility_status + eligibility_* columns on patients; all nullable / defaulted)
+// 1c) npx prisma migrate dev --name appointment_visit_type
+//     (adds enum appointment_visit_type + appointments.visit_type, default NEW_CONSULTATION, so every
+//      existing row stays valid, plus the index appointments(organization_id, scheduled_at) used by the
+//      day-range queries of the Appointments & Shift Schedule page)
 // 2) Run once in the Supabase SQL editor, after the migration (back up first):
 //    insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 //    values ('insurance-contracts', 'insurance-contracts', false, 10485760, '{application/pdf}')
@@ -99,6 +104,17 @@ enum AppointmentStatus {
   NO_SHOW
 
   @@map("appointment_status")
+}
+
+/// نوع الزيارة عند الحجز.
+/// - NEW_CONSULTATION: كشف جديد (الافتراضي).
+/// - FOLLOW_UP: مراجعة / متابعة لزيارة سابقة.
+/// يُختار من نافذة "Book New Appointment" ويظهر في جدول المواعيد والفوترة لاحقاً.
+enum AppointmentVisitType {
+  NEW_CONSULTATION
+  FOLLOW_UP
+
+  @@map("appointment_visit_type")
 }
 
 enum AuditActionType {
@@ -705,29 +721,32 @@ model Patient {
 }
 
 /// المواعيد الطبية.
+/// - visitType: نوع الزيارة المختار عند الحجز (كشف جديد / مراجعة). الافتراضي NEW_CONSULTATION.
+///   الفوترة والتغطية والضريبة تُحسب عند تسجيل الوصول (Check-In) من سعر الطبيب وعقد المريض، لا من هذا الحقل.
 model Appointment {
-  id               String            @id @default(uuid()) @db.Uuid
-  organizationId   String            @map("organization_id") @db.Uuid
-  clinicId         String            @map("clinic_id") @db.Uuid
-  doctorId         String            @map("doctor_id") @db.Uuid
-  patientId        String            @map("patient_id") @db.Uuid
-  createdByUserId  String?           @map("created_by_user_id") @db.Uuid
-  status           AppointmentStatus @default(SCHEDULED)
-  scheduledAt      DateTime          @map("scheduled_at")
-  startedAt        DateTime?         @map("started_at")
-  completedAt      DateTime?         @map("completed_at")
-  signedAt         DateTime?         @map("signed_at")
-  signedByUserId   String?           @map("signed_by_user_id") @db.Uuid
-  chiefComplaint   String?           @map("chief_complaint")
+  id               String               @id @default(uuid()) @db.Uuid
+  organizationId   String               @map("organization_id") @db.Uuid
+  clinicId         String               @map("clinic_id") @db.Uuid
+  doctorId         String               @map("doctor_id") @db.Uuid
+  patientId        String               @map("patient_id") @db.Uuid
+  createdByUserId  String?              @map("created_by_user_id") @db.Uuid
+  status           AppointmentStatus    @default(SCHEDULED)
+  visitType        AppointmentVisitType @default(NEW_CONSULTATION) @map("visit_type")
+  scheduledAt      DateTime             @map("scheduled_at")
+  startedAt        DateTime?            @map("started_at")
+  completedAt      DateTime?            @map("completed_at")
+  signedAt         DateTime?            @map("signed_at")
+  signedByUserId   String?              @map("signed_by_user_id") @db.Uuid
+  chiefComplaint   String?              @map("chief_complaint")
   diagnosis        String?
-  diagnosisIcd10Am String?           @map("diagnosis_icd10_am")
-  procedureAchi    String?           @map("procedure_achi")
-  sbsCode          String?           @map("sbs_code")
+  diagnosisIcd10Am String?              @map("diagnosis_icd10_am")
+  procedureAchi    String?              @map("procedure_achi")
+  sbsCode          String?              @map("sbs_code")
   prescriptions    String?
-  isLocked         Boolean           @default(false) @map("is_locked")
+  isLocked         Boolean              @default(false) @map("is_locked")
   notes            String?
-  createdAt        DateTime          @default(now()) @map("created_at")
-  updatedAt        DateTime          @updatedAt @map("updated_at")
+  createdAt        DateTime             @default(now()) @map("created_at")
+  updatedAt        DateTime             @updatedAt @map("updated_at")
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
   clinic       Clinic       @relation(fields: [clinicId], references: [id], onDelete: Restrict)
@@ -741,6 +760,7 @@ model Appointment {
   @@index([organizationId])
   @@index([organizationId, clinicId])
   @@index([organizationId, doctorId, scheduledAt])
+  @@index([organizationId, scheduledAt])
   @@index([organizationId, patientId])
   @@index([organizationId, status])
   @@map("appointments")
